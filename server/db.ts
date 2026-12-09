@@ -240,7 +240,7 @@ export function getPendingUrlsCount(): number {
         )
         AND (
           s.last_scanned_at IS NULL
-          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-5 minutes'))
+          OR s.scan_status = 'error'
         )
     `
     )
@@ -686,12 +686,13 @@ export function getUrlsForExtraction(
     ? `(s.scan_status = 'error' AND (s.last_scanned_at IS NULL OR s.last_scanned_at < ?))`
     : `(s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-5 minutes'))`;
   const emptyEpisodeCondition = hasRetryTs
-    ? `(s.scan_status = 'empty' AND (
+    ? `(s.scan_status = 'empty' AND (s.last_scanned_at IS NULL OR s.last_scanned_at < ?) AND (
          length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5
          OR lower(s.url) LIKE '%episode%'
          OR lower(s.url) LIKE '%vostfr%'
          OR lower(s.url) LIKE '%-vf%'
-       ) AND s.last_scanned_at < datetime('now', '-30 minutes'))`
+         OR lower(s.url) LIKE '%/film%'
+       ))`
     : '0';
 
   const stmt = db.prepare(
@@ -723,7 +724,7 @@ export function getUrlsForExtraction(
 
   return (
     hasRetryTs
-      ? stmt.all(opts.retryErrorsBeforeIso!, limit)
+      ? stmt.all(opts.retryErrorsBeforeIso!, opts.retryErrorsBeforeIso!, limit)
       : stmt.all(limit)
   ) as Array<{ url: string; lastmod: string | null }>;
 }

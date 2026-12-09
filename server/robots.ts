@@ -275,23 +275,48 @@ class RobotManager {
     throw lastError instanceof Error ? lastError : new Error('Erreur réseau');
   }
 
-  private async fetchBufferWithTimeout(rawUrl: string, timeoutMs = 20000): Promise<{
+  private async fetchBufferWithTimeout(
+    rawUrl: string,
+    timeoutMs = 25000,
+    retries = 2
+  ): Promise<{
     status: number;
     buffer: Buffer;
     contentType: string;
   }> {
     validateExternalUrl(rawUrl);
-    const res = await fetch(rawUrl, {
-      headers: this.getSourceHeaders(),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const ab = await res.arrayBuffer();
-    return {
-      status: res.status,
-      buffer: Buffer.from(ab),
-      contentType: res.headers.get('content-type') || '',
-    };
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(rawUrl, {
+          headers: this.getSourceHeaders(),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const ab = await res.arrayBuffer();
+        if (
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < retries &&
+          !this.stopRequested
+        ) {
+          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 600)));
+          continue;
+        }
+        return {
+          status: res.status,
+          buffer: Buffer.from(ab),
+          contentType: res.headers.get('content-type') || '',
+        };
+      } catch (err) {
+        lastError = err;
+        if (attempt < retries && !this.stopRequested && this.isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 800)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Erreur réseau');
   }
 
   private async sendWebhookAlert(title: string, message: string, hint: string | null): Promise<void> {
@@ -642,11 +667,17 @@ class RobotManager {
     });
   }
 
-  // --- Robot 1: Sitemap Discovery (Streamed per sub-sitemap for 512 MB RAM safety) ---
+  // --- Robot 1: Sitemap Discovery (Resumable & Streamed per sub-sitemap for 512 MB RAM safety) ---
   public async runSitemapDiscovery(baseUrlInput?: string): Promise<{ discovered: number }> {
     if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
 
-    const baseUrlRaw = (baseUrlInput || process.env.SOURCE_BASE_URL || '').trim().replace(/\/+$/, '');
+    const meta = getSitemapMetaAll();
+    const explicitInput = (baseUrlInput || '').trim().replace(/\/+$/, '');
+    const baseUrlRaw = (
+      explicitInput ||
+      (process.env.SOURCE_BASE_URL || '').trim() ||
+      (meta.last_discovery_url || '').trim()
+    ).replace(/\/+$/, '');
     if (!baseUrlRaw) {
       throw new Error('Veuillez renseigner une URL de base (ou SOURCE_BASE_URL).');
     }
@@ -663,11 +694,33 @@ class RobotManager {
     const maxSitemaps = maxSitemapsByPlan[profile.effectivePlan];
     const supabaseConfigured = getSupabaseConfig().configured;
 
-    this.beginTask('sitemap', 3);
+    // Check if we can resume an incomplete sitemap discovery for the same site
+    let resumedPending: string[] = [];
+    let resumedVisited: string[] = [];
+    const sameBase = (meta.last_discovery_url || '').trim().replace(/\/+$/, '') === baseUrlRaw;
+    if (sameBase && meta.sitemap_discovery_complete !== 'true' && meta.pending_sub_sitemaps) {
+      try {
+        const parsedPending = JSON.parse(meta.pending_sub_sitemaps);
+        if (Array.isArray(parsedPending)) {
+          resumedPending = parsedPending.filter((u): u is string => typeof u === 'string' && u.startsWith('http'));
+        }
+        const parsedVisited = meta.visited_sub_sitemaps ? JSON.parse(meta.visited_sub_sitemaps) : [];
+        if (Array.isArray(parsedVisited)) {
+          resumedVisited = parsedVisited.filter((u): u is string => typeof u === 'string' && u.startsWith('http'));
+        }
+      } catch {
+        resumedPending = [];
+        resumedVisited = [];
+      }
+    }
+
+    this.beginTask('sitemap', Math.max(3, resumedPending.length));
     this.log(
       'info',
       'sitemap',
-      `Découverte Sitemap en flux continu sur ${baseUrlRaw} (${profile.label} · max ${maxSitemaps} sous-sitemaps)`
+      resumedPending.length > 0
+        ? `Reprise de la découverte Sitemap (${resumedPending.length} sous-sitemap(s) restant(s)) sur ${baseUrlRaw}.`
+        : `Découverte Sitemap en flux continu sur ${baseUrlRaw} (${profile.label} · max ${maxSitemaps} sous-sitemaps)`
     );
 
     const candidates = [
@@ -678,59 +731,64 @@ class RobotManager {
       `${baseUrlRaw}/sitemap.xml.gz`,
     ];
 
-    const visitedSitemaps = new Set<string>();
-    const queuedSitemaps = new Set<string>();
-    const queue: string[] = [];
+    const visitedSitemaps = new Set<string>(resumedPending.length > 0 ? resumedVisited : []);
+    const queuedSitemaps = new Set<string>(resumedPending);
+    const queue: string[] = [...resumedPending];
+    const failedSubs: string[] = [];
     let totalInserted = 0;
+    let totalRaw = 0;
+    let stoppedByMemory = false;
 
     try {
-      // 1. Check robots.txt for explicit Sitemap: directives
-      try {
-        const robotsTxt = await this.fetchTextWithTimeout(`${baseUrlRaw}/robots.txt`, 10000);
-        if (robotsTxt.status === 200) {
-          const matches = robotsTxt.text.match(/^\s*Sitemap:\s*(https?:\/\/\S+)/gim) || [];
-          for (const line of matches) {
-            const smUrl = line.replace(/^\s*Sitemap:\s*/i, '').trim();
-            if (smUrl && !queuedSitemaps.has(smUrl)) {
-              validateExternalUrl(smUrl);
-              queue.push(smUrl);
-              queuedSitemaps.add(smUrl);
-              this.log('success', 'sitemap', `Sitemap déclaré dans robots.txt : ${smUrl}`);
+      if (queue.length === 0) {
+        // 1. Check robots.txt for explicit Sitemap: directives
+        try {
+          const robotsTxt = await this.fetchTextWithTimeout(`${baseUrlRaw}/robots.txt`, 12000, 1);
+          if (robotsTxt.status === 200) {
+            const matches = robotsTxt.text.match(/^\s*Sitemap:\s*(https?:\/\/\S+)/gim) || [];
+            for (const line of matches) {
+              const smUrl = line.replace(/^\s*Sitemap:\s*/i, '').trim();
+              if (smUrl && !queuedSitemaps.has(smUrl)) {
+                validateExternalUrl(smUrl);
+                queue.push(smUrl);
+                queuedSitemaps.add(smUrl);
+                this.log('success', 'sitemap', `Sitemap déclaré dans robots.txt : ${smUrl}`);
+              }
             }
           }
-        }
-      } catch {
-        // Ignore robots.txt failure
-      }
-
-      // 2. Check standard root sitemap URLs
-      for (const c of candidates) {
-        if (await this.waitIfPaused()) break;
-        if (queuedSitemaps.has(c)) continue;
-        try {
-          const { status, buffer } = await this.fetchBufferWithTimeout(c, 15000);
-          if (status === 200 && buffer.length > 30) {
-            queue.push(c);
-            queuedSitemaps.add(c);
-            this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
-            if (queue.length >= 2) break;
-          }
         } catch {
-          // Try next candidate
+          // Ignore robots.txt failure
+        }
+
+        // 2. Check standard root sitemap URLs
+        for (const c of candidates) {
+          if (await this.waitIfPaused()) break;
+          if (queuedSitemaps.has(c)) continue;
+          try {
+            const { status, buffer } = await this.fetchBufferWithTimeout(c, 20000, 1);
+            if (status === 200 && buffer.length > 30) {
+              queue.push(c);
+              queuedSitemaps.add(c);
+              this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
+              if (queue.length >= 2) break;
+            }
+          } catch {
+            // Try next candidate
+          }
         }
       }
 
       let processedSitemaps = 0;
-      let totalRaw = 0;
-      let stoppedByMemory = false;
 
-      if (queue.length === 0) {
+      if (queue.length === 0 && visitedSitemaps.size === 0) {
         this.log('warn', 'sitemap', 'Aucun sitemap XML standard trouvé — bascule sur la découverte HTML du catalogue.');
       }
 
-      while (queue.length > 0 && visitedSitemaps.size < maxSitemaps) {
+      while (queue.length > 0 && processedSitemaps < maxSitemaps) {
         if (await this.waitIfPaused()) break;
-        if (this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'sitemap')) {
+
+        // Run GC before evaluating memory ceiling so temporary XML allocations don't falsely abort discovery
+        if (processedSitemaps > 0 && this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'sitemap')) {
           stoppedByMemory = true;
           break;
         }
@@ -742,8 +800,11 @@ class RobotManager {
         this.updateProgress(processedSitemaps, Math.min(maxSitemaps, processedSitemaps + queue.length + 1), 1, smUrl);
 
         try {
-          const { status, buffer } = await this.fetchBufferWithTimeout(smUrl, 20000);
+          const { status, buffer } = await this.fetchBufferWithTimeout(smUrl, 25000, 2);
           if (status !== 200) {
+            if (status === 429 || status >= 500) {
+              failedSubs.push(smUrl);
+            }
             processedSitemaps++;
             continue;
           }
@@ -768,23 +829,22 @@ class RobotManager {
             const filtered = filterSitemapEntries(parsed.entries);
             parsed.entries.length = 0;
 
-            // Flush SQLite in bounded chunks & yield event loop so /api/health always responds instantly
-            for (let i = 0; i < filtered.length; i += 1000) {
-              const chunk = filtered.slice(i, i + 1000);
+            // Flush SQLite & Supabase in bounded 500-row chunks & yield event loop
+            for (let i = 0; i < filtered.length; i += 500) {
+              const chunk = filtered.slice(i, i + 500);
               totalInserted += insertSitemapEntriesBatch(chunk, { deferPendingCountInvalidation: true });
-              await new Promise((r) => setImmediate(r));
-            }
-
-            if (supabaseConfigured && filtered.length > 0 && !this.stopRequested) {
-              try {
-                await pushSitemapBatchToSupabase(filtered);
-              } catch (sbErr) {
-                this.log(
-                  'warn',
-                  'sitemap',
-                  `Synchro lot Supabase différée (${smUrl}) : ${sbErr instanceof Error ? sbErr.message : 'erreur'}`
-                );
+              if (supabaseConfigured && chunk.length > 0 && !this.stopRequested) {
+                try {
+                  await pushSitemapBatchToSupabase(chunk);
+                } catch (sbErr) {
+                  this.log(
+                    'warn',
+                    'sitemap',
+                    `Synchro lot Supabase différée (${smUrl}) : ${sbErr instanceof Error ? sbErr.message : 'erreur'}`
+                  );
+                }
               }
+              await new Promise((r) => setImmediate(r));
             }
             filtered.length = 0;
           }
@@ -797,33 +857,54 @@ class RobotManager {
             `${smUrl} → ${rawCount} URLs, ${parsed.subSitemaps.length} sous-sitemaps (${getRssMb()} Mo RSS).`
           );
         } catch (err) {
+          failedSubs.push(smUrl);
           processedSitemaps++;
           this.log('warn', 'sitemap', `Erreur lecture ${smUrl} : ${err instanceof Error ? err.message : 'inconnue'}`);
         }
 
+        if (typeof (globalThis as { gc?: () => void }).gc === 'function') {
+          (globalThis as { gc: () => void }).gc();
+        }
         // Yield between sub-sitemaps to keep event loop responsive
         await new Promise((r) => setImmediate(r));
       }
 
-      // 3. Also inspect homepage & directory pages (/liste-danimes/, /nouveaux-ajouts/) so no anime omitted from XML sitemaps is missed
+      // 3. Inspect homepage & paginated directory pages (/liste-danimes/, /nouveaux-ajouts/) so no anime omitted from XML sitemaps is missed
       if (!this.stopRequested && !stoppedByMemory) {
         try {
-          const home = await this.fetchTextWithTimeout(baseUrlRaw, 12000);
+          const home = await this.fetchTextWithTimeout(baseUrlRaw, 20000, 1);
           if (home.status === 200) {
             const { directoryPages, mediaPages } = discoverDirectoryLinksFromHtml(home.text, home.finalUrl);
             const newlyAddedMedia = insertNewDiscoveredSitemapUrls(mediaPages);
             totalInserted += newlyAddedMedia.length;
 
-            for (const dirUrl of directoryPages.slice(0, 6)) {
+            const dirVisited = new Set<string>();
+            const dirQueue = [...directoryPages];
+            while (dirQueue.length > 0 && dirVisited.size < 25) {
               if (this.stopRequested) break;
+              const dirUrl = dirQueue.shift()!;
+              if (dirVisited.has(dirUrl)) continue;
+              dirVisited.add(dirUrl);
               try {
-                const dirRes = await this.fetchTextWithTimeout(dirUrl, 12000);
+                const dirRes = await this.fetchTextWithTimeout(dirUrl, 15000, 1);
                 if (dirRes.status === 200) {
                   const subLinks = discoverDirectoryLinksFromHtml(dirRes.text, dirRes.finalUrl);
                   const added = insertNewDiscoveredSitemapUrls(subLinks.mediaPages);
                   if (added.length > 0) {
                     totalInserted += added.length;
+                    if (supabaseConfigured && !this.stopRequested) {
+                      try {
+                        await pushSitemapBatchToSupabase(added.map((url) => ({ url, lastmod: null })));
+                      } catch {
+                        // Ignore deferred dir push error
+                      }
+                    }
                     this.log('info', 'sitemap', `Annuaire ${dirUrl} → ${added.length} nouvelle(s) fiche(s) découverte(s).`);
+                  }
+                  for (const nextDir of subLinks.directoryPages) {
+                    if (!dirVisited.has(nextDir) && !dirQueue.includes(nextDir)) {
+                      dirQueue.push(nextDir);
+                    }
                   }
                 }
               } catch {
@@ -837,10 +918,12 @@ class RobotManager {
       }
 
       const suffix = stoppedByMemory
-        ? ' (arrêt anticipé par protection RAM)'
+        ? ' (reprise automatique prévue au prochain lot)'
         : queue.length > 0
           ? ` (plafond ${maxSitemaps} sous-sitemaps atteint)`
-          : '';
+          : failedSubs.length > 0
+            ? ` (${failedSubs.length} sous-sitemap(s) en attente de reprise)`
+            : '';
       this.log(
         'success',
         'sitemap',
@@ -848,9 +931,19 @@ class RobotManager {
       );
       return { discovered: totalInserted };
     } finally {
+      // Allow failed sub-sitemaps to be retried on resume
+      for (const fUrl of failedSubs) {
+        visitedSitemaps.delete(fUrl);
+      }
+      const remainingQueue = Array.from(new Set([...queue, ...failedSubs]));
+      const isComplete = remainingQueue.length === 0 && !stoppedByMemory && !this.stopRequested;
+
       setSitemapMeta('last_discovery_url', baseUrlRaw);
       setSitemapMeta('last_discovery_at', new Date().toISOString());
       setSitemapMeta('last_discovery_count', String(totalInserted));
+      setSitemapMeta('pending_sub_sitemaps', JSON.stringify(remainingQueue));
+      setSitemapMeta('visited_sub_sitemaps', JSON.stringify(Array.from(visitedSitemaps)));
+      setSitemapMeta('sitemap_discovery_complete', isComplete ? 'true' : 'false');
       this.endTask();
     }
   }
@@ -1093,6 +1186,37 @@ class RobotManager {
     }
   }
 
+  public async runExtractorAndResumeIfNeeded(options: {
+    forceRescan?: boolean;
+    retryErrors?: boolean;
+    concurrency?: number;
+    delayMs?: number;
+  } = {}): Promise<{ processed: number; saved: number }> {
+    const meta = getSitemapMetaAll();
+    const sourceBaseUrl = ((process.env.SOURCE_BASE_URL || '').trim() || (meta.last_discovery_url || '').trim()).replace(/\/+$/, '');
+    const hasPendingSubSitemaps = (() => {
+      try {
+        const arr = meta.pending_sub_sitemaps ? JSON.parse(meta.pending_sub_sitemaps) : [];
+        return Array.isArray(arr) && arr.length > 0;
+      } catch {
+        return false;
+      }
+    })();
+
+    const counts = getLocalCounts();
+    const incomplete = counts.sitemap_entries === 0 || meta.sitemap_discovery_complete !== 'true' || hasPendingSubSitemaps;
+
+    if (
+      !options.forceRescan &&
+      sourceBaseUrl &&
+      incomplete &&
+      (counts.sitemap_entries === 0 || getPendingUrlsCount() < 500 || hasPendingSubSitemaps)
+    ) {
+      await this.runSitemapDiscovery(sourceBaseUrl);
+    }
+    return this.runExtractor(options);
+  }
+
   // --- Robot 3: Non-destructive Link Availability Check (keeps ALL links saved) ---
   public async runHealthCheck(
     limit = 300,
@@ -1327,7 +1451,7 @@ class RobotManager {
     return { ok: true, issue: null };
   }
 
-  public async runAutopilotCycle(): Promise<void> {
+  public async runAutopilotCycle(options: { manual?: boolean } = {}): Promise<void> {
     if (this.running) {
       this.log('warn', 'autopilot', 'Cycle ignoré : un autre robot est déjà actif.');
       return;
@@ -1349,16 +1473,18 @@ class RobotManager {
 
     let hadErrorOrInterrupt = false;
     try {
-      if ((process.env.SOURCE_BASE_URL || '').trim()) {
-        const meta = getSitemapMetaAll();
+      const meta = getSitemapMetaAll();
+      const sourceBaseUrl = ((process.env.SOURCE_BASE_URL || '').trim() || (meta.last_discovery_url || '').trim()).replace(/\/+$/, '');
+      if (sourceBaseUrl) {
         const counts = getLocalCounts();
         const pendingCount = getPendingUrlsCount();
         const lastDiscMs = meta.last_discovery_at ? Date.parse(meta.last_discovery_at) : 0;
         const ageMs = lastDiscMs ? Date.now() - lastDiscMs : Infinity;
+        const incompleteSitemap = meta.sitemap_discovery_complete !== 'true';
 
-        // Only re-crawl full sitemaps if none exist yet OR (queue is empty AND last discovery was > 24 hours ago)
-        if (counts.sitemap_entries === 0 || (pendingCount === 0 && ageMs >= 86_400_000)) {
-          await this.runSitemapDiscovery();
+        // Re-crawl or resume sitemaps if none exist yet, previous discovery was incomplete, or queue is empty after 24h
+        if (counts.sitemap_entries === 0 || incompleteSitemap || (pendingCount === 0 && ageMs >= 86_400_000)) {
+          await this.runSitemapDiscovery(sourceBaseUrl);
         } else {
           const minsAgo = Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 60_000)) : 0;
           this.log(
@@ -1393,7 +1519,7 @@ class RobotManager {
         return;
       }
 
-      await this.runExtractor({ forceRescan: false });
+      await this.runExtractor({ forceRescan: false, retryErrors: Boolean(options.manual) });
       if (this.cycleStopRequested) {
         hadErrorOrInterrupt = true;
         saveAutopilotConfig({ last_status: 'Arrêté par l’opérateur' });

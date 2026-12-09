@@ -196,7 +196,7 @@ app.post('/api/robots/extractor/start', (req, res) => {
   const concurrency = req.body?.concurrency !== undefined ? Number(req.body.concurrency) : undefined;
   const delayMs = req.body?.delayMs !== undefined ? Number(req.body.delayMs) : undefined;
 
-  void robotManager.runExtractor({ forceRescan, retryErrors, concurrency, delayMs }).catch((err) => {
+  void robotManager.runExtractorAndResumeIfNeeded({ forceRescan, retryErrors, concurrency, delayMs }).catch((err) => {
     robotManager.log('error', 'extractor', err instanceof Error ? err.message : 'Erreur extraction');
   });
   res.json({ started: true });
@@ -242,7 +242,7 @@ app.post('/api/robots/autopilot/run', (_req, res) => {
     res.status(409).json({ error: 'Un robot est déjà actif.' });
     return;
   }
-  void robotManager.runAutopilotCycle();
+  void robotManager.runAutopilotCycle({ manual: true });
   res.json({ started: true });
 });
 

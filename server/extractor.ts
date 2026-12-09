@@ -484,6 +484,8 @@ export function discoverDirectoryLinksFromHtml(html: string, baseUrl: string): {
   }
   const baseHost = baseParsed.hostname.toLowerCase();
 
+  const DIRECTORY_ROOT_RE = /\/(?:liste[-_]?d?animes?|nouveaux[-_]?ajouts|catalogue|animes|series|films)(?:\/page\/\d+)?\/?$/i;
+
   $('a[href]').each((_, el) => {
     const href = ($(el).attr('href') || '').trim();
     if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
@@ -492,13 +494,15 @@ export function discoverDirectoryLinksFromHtml(html: string, baseUrl: string): {
       if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
       if (u.hostname.toLowerCase() !== baseHost) return;
       u.hash = '';
-      if (EDITORIAL_URL_PATTERNS.some((re) => re.test(u.pathname))) return;
       if (NON_PLAYER_URL_RE.test(u.href)) return;
 
       const p = u.pathname.toLowerCase();
-      if (/\/(?:liste[-_]?d?animes?|nouveaux[-_]?ajouts|catalogue|animes|series|films)\/?$/i.test(p)) {
+      if (DIRECTORY_ROOT_RE.test(p)) {
         directoryPages.add(u.href);
-      } else if (/\/(?:animes?|series?|films?|mangas?|episodes?)\/[^/]+/i.test(p)) {
+        return;
+      }
+      if (EDITORIAL_URL_PATTERNS.some((re) => re.test(u.pathname))) return;
+      if (/\/(?:animes?|series?|films?|mangas?|episodes?)\/[^/]+/i.test(p)) {
         mediaPages.add(u.href);
       }
     } catch {
