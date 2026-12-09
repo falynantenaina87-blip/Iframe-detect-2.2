@@ -9,6 +9,8 @@ import {
   validateExternalUrl,
 } from './normalizer.ts';
 import {
+  discoverDirectoryLinksFromHtml,
+  discoverEpisodeUrlsFromHtml,
   extractPlayersFromHtml,
   filterSitemapEntries,
   parseHlsResolution,
@@ -226,7 +228,7 @@ test('parseSitemapXml decodes XML entities/CDATA and filterSitemapEntries scales
   assert.ok(elapsedMs < 1500, `Expected O(N) filter under 1500ms, got ${elapsedMs}ms`);
 });
 
-test('prioritizeAndFilterSubSitemaps drops showcase & taxonomy sitemaps when chapter sitemaps exist', () => {
+test('prioritizeAndFilterSubSitemaps drops taxonomy sitemaps and keeps chapter sitemaps first with overview fallback', () => {
   const subs = [
     'https://source1.test/category-sitemap.xml',
     'https://source1.test/wp-manga-sitemap1.xml',
@@ -239,6 +241,8 @@ test('prioritizeAndFilterSubSitemaps drops showcase & taxonomy sitemaps when cha
   assert.deepEqual(filtered, [
     'https://source1.test/wp-manga-chapters-sitemap1.xml',
     'https://source1.test/wp-manga-chapters-sitemap2.xml',
+    'https://source1.test/wp-manga-sitemap1.xml',
+    'https://source1.test/wp-manga-sitemap2.xml',
   ]);
 });
 
@@ -316,6 +320,17 @@ test('filterSitemapEntries preserves episodes whose slug starts with about/page/
   assert.equal(highEp.episode, 1122);
   assert.equal(highEp.code_episode, 'S01E1122');
 
+  const seasonAnime = normalizeMediaMetadata(
+    'https://source1.test/anime/jujutsu-kaisen-saison-2-vostfr/jujutsu-kaisen-saison-2-05-vostfr/',
+    'Jujutsu Kaisen Saison 2 - 05 VOSTFR',
+    ''
+  );
+  assert.equal(seasonAnime.media_type, 'anime');
+  assert.equal(seasonAnime.titre_serie, 'Jujutsu Kaisen');
+  assert.equal(seasonAnime.saison, 2);
+  assert.equal(seasonAnime.episode, 5);
+  assert.equal(seasonAnime.code_episode, 'S02E05');
+
   const movieWithYear = normalizeMediaMetadata(
     'https://source1.test/films/dune-2024',
     'Dune - 2024',
@@ -324,4 +339,74 @@ test('filterSitemapEntries preserves episodes whose slug starts with about/page/
   assert.equal(movieWithYear.media_type, 'film');
   assert.equal(movieWithYear.episode, 0);
   assert.equal(movieWithYear.annee, 2024);
+});
+
+test('Madara episode & overview pages discover all episodes, all 7 hosts, and directory links', () => {
+  const episodeHtml = `<!doctype html>
+  <html><head><title>Bleach - 001 VF - 001</title></head>
+  <body class="postid-9876">
+    <select class="selectpicker host-select">
+      <option selected value="LECTEUR myTV" data-redirect="?host=LECTEUR+myTV">LECTEUR myTV</option>
+      <option value="LECTEUR MOON">LECTEUR MOON</option>
+      <option value="LECTEUR SB">LECTEUR SB</option>
+      <option value="LECTEUR VOE">LECTEUR VOE</option>
+      <option value="LECTEUR Stape">LECTEUR Stape</option>
+      <option value="LECTEUR Vm">LECTEUR Vm</option>
+      <option value="LECTEUR Send">LECTEUR Send</option>
+    </select>
+    <select class="c-selectpicker selectpicker_chapter">
+      <option data-redirect="https://source1.test/anime/bleach-vf/bleach-001-vf/" selected>001</option>
+      <option data-redirect="https://source1.test/anime/bleach-vf/bleach-002-vf/">002</option>
+      <option value="bleach-003-vf">003</option>
+    </select>
+    <a class="btn next_page" href="https://source1.test/anime/bleach-vf/bleach-002-vf/">Next</a>
+    <div class="reading-content">
+      <iframe src="https://embed2-voe.test/embed-nwno0nn3drg3.html"></iframe>
+    </div>
+    <script>
+      var hosts = {
+        'LECTEUR MOON': '<iframe src="https://host4.test/e/inkauczjmshj"></iframe>',
+        'LECTEUR SB': { url: 'https://hostsb.test/e/111222' },
+        'LECTEUR VOE': 'https://embed6-voe.test/e/ez6ttz7kce0u',
+        'LECTEUR Stape': '<iframe src="https://embed17-streamtape.test/e/pj1lWylkO4crrb7"></iframe>',
+        'LECTEUR Vm': 'https://vidmoly.test/embed-abc.html',
+        'LECTEUR Send': 'https://sendvid.test/embed/xyz'
+      };
+    </script>
+  </body></html>`;
+
+  const extracted = extractPlayersFromHtml(
+    episodeHtml,
+    'https://source1.test/anime/bleach-vf/bleach-001-vf/'
+  );
+  assert.equal(extracted.lecteurs.length, 7);
+  assert.equal(extracted.totalHostOptionsCount, 7);
+  assert.equal(extracted.madaraMangaId, '9876');
+  assert.equal(extracted.lecteurs.every((l) => l.langue === 'VF'), true);
+  assert.deepEqual(extracted.discoveredEpisodeUrls, [
+    'https://source1.test/anime/bleach-vf/bleach-002-vf/',
+    'https://source1.test/anime/bleach-vf/bleach-003-vf/',
+  ]);
+
+  const homeHtml = `<html><body>
+    <a href="https://source1.test/liste-danimes/">LISTE</a>
+    <a href="https://source1.test/nouveaux-ajouts/">NOUVEAU</a>
+    <a href="https://source1.test/anime/red-river/">Red River</a>
+  </body></html>`;
+  const dir = discoverDirectoryLinksFromHtml(homeHtml, 'https://source1.test/');
+  assert.equal(dir.directoryPages.includes('https://source1.test/liste-danimes/'), true);
+  assert.equal(dir.directoryPages.includes('https://source1.test/nouveaux-ajouts/'), true);
+  assert.equal(dir.mediaPages.includes('https://source1.test/anime/red-river/'), true);
+
+  const overviewEps = discoverEpisodeUrlsFromHtml(
+    `<html><body>
+      <li class="wp-manga-chapter"><a href="https://source1.test/anime/red-river/red-river-01-vostfr/">01</a></li>
+      <li class="wp-manga-chapter"><a href="https://source1.test/anime/red-river/red-river-23-vostfr/">23</a></li>
+    </body></html>`,
+    'https://source1.test/anime/red-river/'
+  );
+  assert.deepEqual(overviewEps, [
+    'https://source1.test/anime/red-river/red-river-01-vostfr/',
+    'https://source1.test/anime/red-river/red-river-23-vostfr/',
+  ]);
 });

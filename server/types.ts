@@ -190,4 +190,7 @@ export interface ExtractedMediaResult {
   lecteurs: ExtractedPlayerCandidate[];
   resolveEndpoints: string[];
   hostOptions?: HostSelectOption[];
+  totalHostOptionsCount?: number;
+  discoveredEpisodeUrls?: string[];
+  madaraMangaId?: string | null;
 }

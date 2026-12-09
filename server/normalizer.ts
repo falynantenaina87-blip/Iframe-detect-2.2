@@ -185,9 +185,9 @@ export function normalizeMediaMetadata(
     saison = parseInt(sxeMatch[1], 10);
     episode = parseInt(sxeMatch[2], 10);
   } else {
-    const seasonOnly = `${rawTitle} ${urlPathname}`.match(/\bs(?:aison|eason)?[\s._/-]*(\d{1,2})\b/i);
+    const seasonOnly = `${rawTitle} ${urlPathname}`.match(/\b(?:s(?:aison|eason)[\s._/-]*(\d{1,2})|s(\d{1,2}))\b/i);
     const epOnly = `${rawTitle} ${urlPathname}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
-    if (seasonOnly) saison = parseInt(seasonOnly[1], 10);
+    if (seasonOnly) saison = parseInt(seasonOnly[1] || seasonOnly[2], 10);
     if (epOnly) {
       episode = parseInt(epOnly[1], 10);
       if (saison === 0) saison = 1;

@@ -12,8 +12,11 @@ import {
   db,
   getAutopilotConfig,
   getLocalCounts,
+  getPendingUrlsCount,
+  getPreflightCandidateUrls,
   getSitemapMetaAll,
   getUrlsForExtraction,
+  insertNewDiscoveredSitemapUrls,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
   markSitemapEntryScanned,
@@ -26,6 +29,8 @@ import {
 } from './db.ts';
 import {
   detectQualityFromHtml,
+  discoverDirectoryLinksFromHtml,
+  discoverEpisodeUrlsFromHtml,
   extractPlayersFromHtml,
   filterSitemapEntries,
   parseHlsResolution,
@@ -62,6 +67,7 @@ class RobotManager {
   private running = false;
   private paused = false;
   private stopRequested = false;
+  private cycleStopRequested = false;
   private activeRobot: ActiveRobotName = 'idle';
 
   private hydrating = false;
@@ -149,6 +155,7 @@ class RobotManager {
   }
 
   public stop(): void {
+    this.cycleStopRequested = true;
     if (this.running) {
       this.stopRequested = true;
       this.paused = false;
@@ -379,8 +386,62 @@ class RobotManager {
 
     const result = extractPlayersFromHtml(html, finalUrl);
 
+    // If this is an anime/series overview page with no chapters in static HTML, try Madara AJAX chapter endpoints
+    if (
+      !isDemoUrl(finalUrl) &&
+      (result.discoveredEpisodeUrls?.length ?? 0) === 0 &&
+      result.madaraMangaId
+    ) {
+      try {
+        const parsedFinal = new URL(finalUrl);
+        if (/\/(?:animes?|series?|mangas?)\/[^/]+\/?$/i.test(parsedFinal.pathname)) {
+          const ajaxEndpoints = [
+            {
+              url: `${parsedFinal.origin}/wp-admin/admin-ajax.php`,
+              body: `action=manga_get_chapters&manga=${encodeURIComponent(result.madaraMangaId)}`,
+            },
+            {
+              url: `${parsedFinal.href.replace(/\/?$/, '/')}ajax/chapters/`,
+              body: '',
+            },
+          ];
+          for (const ep of ajaxEndpoints) {
+            if (this.stopRequested) break;
+            try {
+              validateExternalUrl(ep.url);
+              const ajaxRes = await fetch(ep.url, {
+                method: 'POST',
+                headers: {
+                  ...this.getSourceHeaders(),
+                  'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                  'X-Requested-With': 'XMLHttpRequest',
+                  Referer: finalUrl,
+                },
+                body: ep.body || undefined,
+                signal: AbortSignal.timeout(10000),
+              });
+              if (ajaxRes.ok) {
+                const ajaxHtml = await ajaxRes.text();
+                const ajaxEps = discoverEpisodeUrlsFromHtml(ajaxHtml, finalUrl);
+                if (ajaxEps.length > 0) {
+                  result.discoveredEpisodeUrls = Array.from(
+                    new Set([...(result.discoveredEpisodeUrls || []), ...ajaxEps])
+                  );
+                  break;
+                }
+              }
+            } catch {
+              // Try next AJAX endpoint
+            }
+          }
+        }
+      } catch {
+        // Ignore AJAX discovery error
+      }
+    }
+
     // Resolve any JSON endpoints discovered in page scripts
-    for (const ep of result.resolveEndpoints.slice(0, 5)) {
+    for (const ep of result.resolveEndpoints.slice(0, 10)) {
       try {
         const res = await this.fetchTextWithTimeout(ep, 8000);
         if (res.status === 200) {
@@ -406,20 +467,47 @@ class RobotManager {
       }
     }
 
-    // Probe ?host=<option> (or direct same-host switch URLs) when <select class="host-select"> has multiple hosts not already in static HTML
+    // Probe ?host=<option> (or direct same-host switch URLs) when <select class="host-select"> has hosts not already extracted
     const hostOptions = result.hostOptions || [];
-    if (
-      !isDemoUrl(finalUrl) &&
-      hostOptions.length > 0 &&
-      result.lecteurs.length < Math.max(2, hostOptions.length)
-    ) {
+    const expectedHostCount = Math.max(2, result.totalHostOptionsCount || hostOptions.length);
+    if (!isDemoUrl(finalUrl) && hostOptions.length > 0 && result.lecteurs.length < expectedHostCount) {
       const knownUrls = new Set(result.lecteurs.map((l) => l.url_iframe));
+      const knownServerLabels = new Set(result.lecteurs.map((l) => l.nom_serveur.trim().toLowerCase()));
       const baseParsed = new URL(finalUrl);
       let probesWithoutNew = 0;
       let anyNewFound = false;
 
-      for (const opt of hostOptions.slice(0, 6)) {
+      const tryProbeUrl = async (targetHref: string, label: string): Promise<boolean> => {
+        try {
+          const altRes = await this.fetchTextWithTimeout(targetHref, 10000);
+          if (altRes.status !== 200) return false;
+          const altExtracted = extractPlayersFromHtml(altRes.text, altRes.finalUrl);
+          let foundNew = false;
+          for (const cand of altExtracted.lecteurs) {
+            if (!knownUrls.has(cand.url_iframe)) {
+              knownUrls.add(cand.url_iframe);
+              const srvName = normalizeServerName(label || cand.nom_serveur, cand.fournisseur, result.lecteurs.length);
+              knownServerLabels.add(srvName.toLowerCase());
+              result.lecteurs.push({
+                ...cand,
+                nom_serveur: srvName,
+              });
+              foundNew = true;
+              anyNewFound = true;
+            }
+          }
+          return foundNew;
+        } catch {
+          return false;
+        }
+      };
+
+      for (const opt of hostOptions.slice(0, 25)) {
         if (this.stopRequested) break;
+        if (opt.label && knownServerLabels.has(opt.label.trim().toLowerCase())) {
+          continue;
+        }
+
         let targetHref: string;
         if (opt.paramName === '__url__') {
           targetHref = opt.value;
@@ -430,34 +518,18 @@ class RobotManager {
         }
         if (targetHref === finalUrl) continue;
 
-        try {
-          const altRes = await this.fetchTextWithTimeout(targetHref, 10000);
-          if (altRes.status === 200) {
-            const altExtracted = extractPlayersFromHtml(altRes.text, altRes.finalUrl);
-            let foundNew = false;
-            for (const cand of altExtracted.lecteurs) {
-              if (!knownUrls.has(cand.url_iframe)) {
-                knownUrls.add(cand.url_iframe);
-                result.lecteurs.push({
-                  ...cand,
-                  nom_serveur: normalizeServerName(opt.label || cand.nom_serveur, cand.fournisseur, result.lecteurs.length),
-                });
-                foundNew = true;
-                anyNewFound = true;
-              }
-            }
-            if (!foundNew) {
-              probesWithoutNew++;
-              // Allow testing up to 2 options (option 0 is often the default active host) before concluding ?host= has no effect
-              if (!anyNewFound && probesWithoutNew >= 2) break;
-            }
-          } else {
-            probesWithoutNew++;
-            if (!anyNewFound && probesWithoutNew >= 2) break;
-          }
-        } catch {
+        let foundNew = await tryProbeUrl(targetHref, opt.label);
+        if (!foundNew && !anyNewFound && opt.paramName === 'host') {
+          const serverAlt = new URL(baseParsed.href);
+          serverAlt.searchParams.set('server', opt.value);
+          foundNew = await tryProbeUrl(serverAlt.href, opt.label);
+        }
+
+        if (!foundNew) {
           probesWithoutNew++;
-          if (!anyNewFound && probesWithoutNew >= 2) break;
+          if (!anyNewFound && probesWithoutNew >= 3) break;
+        } else {
+          probesWithoutNew = 0;
         }
       }
 
@@ -482,7 +554,10 @@ class RobotManager {
     return {
       result,
       httpStatus,
-      blockedReason: 'Aucun lecteur vidéo détecté (page vitrine / bande-annonce ignorée).',
+      blockedReason:
+        (result.discoveredEpisodeUrls?.length ?? 0) > 0
+          ? `Page série/animé (${result.discoveredEpisodeUrls?.length} épisode(s) détecté(s), aucun lecteur direct).`
+          : 'Aucun lecteur vidéo détecté (page vitrine / bande-annonce ignorée).',
       saved: false,
     };
   }
@@ -546,37 +621,58 @@ class RobotManager {
       `${baseUrlRaw}/sitemap.xml`,
       `${baseUrlRaw}/wp-sitemap.xml`,
       `${baseUrlRaw}/sitemap_index.xml.gz`,
+      `${baseUrlRaw}/sitemap.xml.gz`,
     ];
 
     const visitedSitemaps = new Set<string>();
     const queuedSitemaps = new Set<string>();
     const queue: string[] = [];
+    let totalInserted = 0;
 
     try {
+      // 1. Check robots.txt for explicit Sitemap: directives
+      try {
+        const robotsTxt = await this.fetchTextWithTimeout(`${baseUrlRaw}/robots.txt`, 10000);
+        if (robotsTxt.status === 200) {
+          const matches = robotsTxt.text.match(/^\s*Sitemap:\s*(https?:\/\/\S+)/gim) || [];
+          for (const line of matches) {
+            const smUrl = line.replace(/^\s*Sitemap:\s*/i, '').trim();
+            if (smUrl && !queuedSitemaps.has(smUrl)) {
+              validateExternalUrl(smUrl);
+              queue.push(smUrl);
+              queuedSitemaps.add(smUrl);
+              this.log('success', 'sitemap', `Sitemap déclaré dans robots.txt : ${smUrl}`);
+            }
+          }
+        }
+      } catch {
+        // Ignore robots.txt failure
+      }
+
+      // 2. Check standard root sitemap URLs
       for (const c of candidates) {
         if (await this.waitIfPaused()) break;
+        if (queuedSitemaps.has(c)) continue;
         try {
           const { status, buffer } = await this.fetchBufferWithTimeout(c, 15000);
           if (status === 200 && buffer.length > 30) {
             queue.push(c);
             queuedSitemaps.add(c);
             this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
-            break;
+            if (queue.length >= 2) break;
           }
         } catch {
           // Try next candidate
         }
       }
 
-      if (queue.length === 0) {
-        this.log('warn', 'sitemap', 'Aucun sitemap standard trouvé (/sitemap_index.xml, /sitemap.xml, /wp-sitemap.xml).');
-        return { discovered: 0 };
-      }
-
       let processedSitemaps = 0;
       let totalRaw = 0;
-      let totalInserted = 0;
       let stoppedByMemory = false;
+
+      if (queue.length === 0) {
+        this.log('warn', 'sitemap', 'Aucun sitemap XML standard trouvé — bascule sur la découverte HTML du catalogue.');
+      }
 
       while (queue.length > 0 && visitedSitemaps.size < maxSitemaps) {
         if (await this.waitIfPaused()) break;
@@ -655,9 +751,36 @@ class RobotManager {
         await new Promise((r) => setImmediate(r));
       }
 
-      setSitemapMeta('last_discovery_url', baseUrlRaw);
-      setSitemapMeta('last_discovery_at', new Date().toISOString());
-      setSitemapMeta('last_discovery_count', String(totalInserted));
+      // 3. Also inspect homepage & directory pages (/liste-danimes/, /nouveaux-ajouts/) so no anime omitted from XML sitemaps is missed
+      if (!this.stopRequested && !stoppedByMemory) {
+        try {
+          const home = await this.fetchTextWithTimeout(baseUrlRaw, 12000);
+          if (home.status === 200) {
+            const { directoryPages, mediaPages } = discoverDirectoryLinksFromHtml(home.text, home.finalUrl);
+            const newlyAddedMedia = insertNewDiscoveredSitemapUrls(mediaPages);
+            totalInserted += newlyAddedMedia.length;
+
+            for (const dirUrl of directoryPages.slice(0, 6)) {
+              if (this.stopRequested) break;
+              try {
+                const dirRes = await this.fetchTextWithTimeout(dirUrl, 12000);
+                if (dirRes.status === 200) {
+                  const subLinks = discoverDirectoryLinksFromHtml(dirRes.text, dirRes.finalUrl);
+                  const added = insertNewDiscoveredSitemapUrls(subLinks.mediaPages);
+                  if (added.length > 0) {
+                    totalInserted += added.length;
+                    this.log('info', 'sitemap', `Annuaire ${dirUrl} → ${added.length} nouvelle(s) fiche(s) découverte(s).`);
+                  }
+                }
+              } catch {
+                // Ignore directory fetch error
+              }
+            }
+          }
+        } catch {
+          // Ignore homepage HTML discovery error
+        }
+      }
 
       const suffix = stoppedByMemory
         ? ' (arrêt anticipé par protection RAM)'
@@ -671,6 +794,9 @@ class RobotManager {
       );
       return { discovered: totalInserted };
     } finally {
+      setSitemapMeta('last_discovery_url', baseUrlRaw);
+      setSitemapMeta('last_discovery_at', new Date().toISOString());
+      setSitemapMeta('last_discovery_count', String(totalInserted));
       this.endTask();
     }
   }
@@ -689,23 +815,29 @@ class RobotManager {
     const forceRescan = Boolean(options.forceRescan);
     const batchSize = profile.supabaseBatchSize;
 
-    const targets = getUrlsForExtraction(forceRescan, 2000);
-    if (targets.length === 0) {
+    const initialTargets = getUrlsForExtraction(forceRescan, 2000);
+    if (initialTargets.length === 0) {
       this.log('info', 'extractor', 'Aucune nouvelle URL à extraire dans sitemap_entries.');
       return { processed: 0, saved: 0 };
     }
 
-    this.beginTask('extractor', targets.length);
+    const targets: Array<{ url: string; lastmod: string | null }> = [...initialTargets];
+    const seenTargetUrls = new Set(targets.map((t) => t.url));
+    const totalPendingAtStart = forceRescan ? targets.length : Math.max(targets.length, getPendingUrlsCount());
+
+    this.beginTask('extractor', totalPendingAtStart);
     this.log(
       'info',
       'extractor',
-      `Extracteur lancé sur ${targets.length} URL(s) · ${concurrency} robot(s) · délai ${delayMs}ms (${profile.label})${forceRescan ? ' · forceRescan' : ''}.`
+      `Extracteur lancé (${totalPendingAtStart} URL(s) en file) · ${concurrency} robot(s) · délai ${delayMs}ms (${profile.label})${forceRescan ? ' · forceRescan' : ''}.`
     );
 
     let index = 0;
     let processed = 0;
     let saved = 0;
+    let discoveredExtra = 0;
     let activeWorkers = 0;
+    let memoryAborted = false;
     const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
     const syncLecteursBuffer: LecteurRecord[] = [];
 
@@ -732,16 +864,34 @@ class RobotManager {
         const myIdx = index++;
         if (myIdx >= targets.length) break;
         if (myIdx % 25 === 0 && this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'extractor')) {
+          memoryAborted = true;
           this.stopRequested = true;
           break;
         }
 
         const target = targets[myIdx];
         activeWorkers++;
-        this.updateProgress(processed, targets.length, activeWorkers, target.url);
+        const currentTotal = Math.max(this.progress.total, targets.length);
+        this.updateProgress(processed, currentTotal, activeWorkers, target.url);
 
         try {
           const preview = await this.extractSingleUrlPreview(target.url, { persist: false });
+
+          // Queue any episode/season URLs discovered on this anime or episode page
+          const extraEps = preview.result.discoveredEpisodeUrls || [];
+          if (extraEps.length > 0) {
+            const newlyInserted = insertNewDiscoveredSitemapUrls(extraEps);
+            if (newlyInserted.length > 0) {
+              discoveredExtra += newlyInserted.length;
+              for (const epUrl of newlyInserted) {
+                if (!seenTargetUrls.has(epUrl)) {
+                  seenTargetUrls.add(epUrl);
+                  targets.push({ url: epUrl, lastmod: null });
+                }
+              }
+            }
+          }
+
           if (preview.saved) {
             const upserted = upsertFilmAndLecteurs({
               ...preview.result,
@@ -757,7 +907,7 @@ class RobotManager {
           } else {
             const isBlocked = preview.httpStatus === 403 || preview.httpStatus === 429 || preview.httpStatus >= 500;
             markSitemapEntryScanned(target.url, isBlocked ? 'error' : 'empty');
-            if (preview.blockedReason) {
+            if (preview.blockedReason && (isBlocked || (preview.result.discoveredEpisodeUrls?.length ?? 0) === 0)) {
               this.log('warn', 'extractor', `${target.url} → ${preview.blockedReason}`);
             }
           }
@@ -767,7 +917,8 @@ class RobotManager {
         } finally {
           activeWorkers--;
           processed++;
-          this.updateProgress(processed, targets.length, activeWorkers, target.url);
+          const latestTotal = Math.max(this.progress.total, targets.length);
+          this.updateProgress(processed, latestTotal, activeWorkers, target.url);
           if (delayMs > 0 && !this.stopRequested) {
             await new Promise((r) => setTimeout(r, delayMs));
           }
@@ -776,9 +927,23 @@ class RobotManager {
     };
 
     try {
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      while (!this.stopRequested && !memoryAborted) {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        if (this.stopRequested || memoryAborted || forceRescan) break;
+
+        // Fetch next pending chunk from SQLite if more URLs remain
+        const nextBatch = getUrlsForExtraction(false, 2000).filter((t) => !seenTargetUrls.has(t.url));
+        if (nextBatch.length === 0) break;
+        const resumeIdx = targets.length;
+        for (const t of nextBatch) {
+          seenTargetUrls.add(t.url);
+          targets.push(t);
+        }
+        index = resumeIdx;
+      }
       await flushSupabaseBatch();
-      this.log('success', 'extractor', `Extraction terminée : ${processed} analysée(s), ${saved} fiche(s) sauvegardée(s).`);
+      const extraMsg = discoveredExtra > 0 ? `, ${discoveredExtra} épisode(s) supplémentaire(s) découvert(s)` : '';
+      this.log('success', 'extractor', `Extraction terminée : ${processed} analysée(s), ${saved} fiche(s) sauvegardée(s)${extraMsg}.`);
       return { processed, saved };
     } finally {
       this.endTask();
@@ -980,9 +1145,7 @@ class RobotManager {
 
   // --- Pre-flight Diagnostic + Autopilot 24/7 Cycle ---
   public async runPreflightDiagnostic(): Promise<{ ok: boolean; issue: string | null }> {
-    const sampleUrls = db
-      .prepare('SELECT url FROM sitemap_entries ORDER BY discovered_at DESC LIMIT 3')
-      .all() as Array<{ url: string }>;
+    const sampleUrls = getPreflightCandidateUrls(3);
 
     if (sampleUrls.length === 0) {
       return { ok: true, issue: null };
@@ -990,6 +1153,7 @@ class RobotManager {
 
     let zeroPlayersCount = 0;
     for (const s of sampleUrls) {
+      if (this.cycleStopRequested) return { ok: false, issue: 'Arrêté par l’opérateur' };
       try {
         const preview = await this.extractSingleUrlPreview(s.url);
         if (preview.httpStatus === 403 || preview.httpStatus === 429 || preview.blockedReason?.includes('anti-bot')) {
@@ -1011,14 +1175,8 @@ class RobotManager {
     }
 
     if (zeroPlayersCount === sampleUrls.length) {
-      const msg = `0 lecteur détecté sur ${sampleUrls.length} fiche(s) témoin(s).`;
-      await this.notify(
-        'warn',
-        'Extraction à 0 lecteur (pré-vol)',
-        msg,
-        'Vérifiez la structure HTML du site cible ou le cookie de session.'
-      );
-      return { ok: false, issue: msg };
+      const msg = `0 lecteur détecté sur ${sampleUrls.length} fiche(s) témoin(s) — poursuite vers l’extracteur.`;
+      this.log('warn', 'autopilot', msg);
     }
 
     return { ok: true, issue: null };
@@ -1030,25 +1188,44 @@ class RobotManager {
       return;
     }
 
+    this.cycleStopRequested = false;
     this.log('info', 'autopilot', 'Démarrage du cycle Autopilote (Sitemap → Pré-vol → Extracteur → Santé → Qualité).');
+    const cfgStart = getAutopilotConfig();
     const nowIso = new Date().toISOString();
-    saveAutopilotConfig({ last_run_at: nowIso, last_status: 'En cours' });
+    saveAutopilotConfig({
+      last_run_at: nowIso,
+      last_status: 'En cours',
+      next_run_at: new Date(Date.now() + Math.max(60_000, Math.round(cfgStart.interval_seconds * 1000))).toISOString(),
+    });
 
     let hadErrorOrInterrupt = false;
     try {
       if ((process.env.SOURCE_BASE_URL || '').trim()) {
         const meta = getSitemapMetaAll();
         const counts = getLocalCounts();
+        const pendingCount = getPendingUrlsCount();
         const lastDiscMs = meta.last_discovery_at ? Date.parse(meta.last_discovery_at) : 0;
         const ageMs = lastDiscMs ? Date.now() - lastDiscMs : Infinity;
-        // Only re-crawl full sitemaps if none exist yet or last discovery was > 1 hour ago
-        if (counts.sitemap_entries === 0 || ageMs >= 3_600_000) {
+
+        // Only re-crawl full sitemaps if none exist yet OR (queue is empty AND last discovery was > 24 hours ago)
+        if (counts.sitemap_entries === 0 || (pendingCount === 0 && ageMs >= 86_400_000)) {
           await this.runSitemapDiscovery();
         } else {
-          const minsAgo = Math.max(0, Math.round(ageMs / 60_000));
-          this.log('info', 'autopilot', `Sitemap déjà découvert il y a ${minsAgo} min (${counts.sitemap_entries} URLs) — passage direct à l’extraction.`);
+          const minsAgo = Number.isFinite(ageMs) ? Math.max(0, Math.round(ageMs / 60_000)) : 0;
+          this.log(
+            'info',
+            'autopilot',
+            `Sitemap conservé (${counts.sitemap_entries} URLs · ${pendingCount} en attente · scan il y a ${minsAgo} min) — passage direct à l’extraction.`
+          );
         }
       }
+
+      if (this.cycleStopRequested) {
+        hadErrorOrInterrupt = true;
+        saveAutopilotConfig({ last_status: 'Arrêté par l’opérateur' });
+        return;
+      }
+
       const preflight = await this.runPreflightDiagnostic();
       if (!preflight.ok) {
         hadErrorOrInterrupt = true;
@@ -1061,12 +1238,30 @@ class RobotManager {
         return;
       }
 
+      if (this.cycleStopRequested) {
+        hadErrorOrInterrupt = true;
+        saveAutopilotConfig({ last_status: 'Arrêté par l’opérateur' });
+        return;
+      }
+
       await this.runExtractor({ forceRescan: false });
+      if (this.cycleStopRequested) {
+        hadErrorOrInterrupt = true;
+        saveAutopilotConfig({ last_status: 'Arrêté par l’opérateur' });
+        return;
+      }
+
       await this.runHealthCheck(150);
+      if (this.cycleStopRequested) {
+        hadErrorOrInterrupt = true;
+        saveAutopilotConfig({ last_status: 'Arrêté par l’opérateur' });
+        return;
+      }
+
       await this.runQualityCheck(100);
 
       const cfg = getAutopilotConfig();
-      const nextRun = new Date(Date.now() + Math.round(cfg.interval_seconds * 1000)).toISOString();
+      const nextRun = new Date(Date.now() + Math.max(100, Math.round(cfg.interval_seconds * 1000))).toISOString();
       saveAutopilotConfig({ last_status: 'Cycle réussi', next_run_at: nextRun });
       this.log('success', 'autopilot', `Cycle Autopilote terminé avec succès (prochain dans ${cfg.interval_seconds}s).`);
     } catch (err) {
@@ -1080,14 +1275,18 @@ class RobotManager {
       });
       this.log('error', 'autopilot', `Échec cycle Autopilote : ${msg}`);
     } finally {
-      if (!hadErrorOrInterrupt) {
-        const cfg = getAutopilotConfig();
-        if (!cfg.next_run_at || Date.parse(cfg.next_run_at) <= Date.now()) {
-          saveAutopilotConfig({
-            next_run_at: new Date(Date.now() + Math.max(100, Math.round(cfg.interval_seconds * 1000))).toISOString(),
-          });
-        }
+      const cfg = getAutopilotConfig();
+      if (this.cycleStopRequested) {
+        const pauseMs = Math.max(60_000, Math.round(cfg.interval_seconds * 1000));
+        saveAutopilotConfig({
+          next_run_at: new Date(Date.now() + pauseMs).toISOString(),
+        });
+      } else if (!hadErrorOrInterrupt && (!cfg.next_run_at || Date.parse(cfg.next_run_at) <= Date.now())) {
+        saveAutopilotConfig({
+          next_run_at: new Date(Date.now() + Math.max(100, Math.round(cfg.interval_seconds * 1000))).toISOString(),
+        });
       }
+      this.cycleStopRequested = false;
     }
   }
 

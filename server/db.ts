@@ -527,6 +527,48 @@ export function getSitemapMetaAll(): Record<string, string> {
   return out;
 }
 
+export function insertNewDiscoveredSitemapUrls(urls: string[]): string[] {
+  if (urls.length === 0) return [];
+  const now = new Date().toISOString();
+  const inserted: string[] = [];
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const stmt = db.prepare(`INSERT OR IGNORE INTO sitemap_entries (url, lastmod, discovered_at) VALUES (?, NULL, ?)`);
+    for (const u of urls) {
+      const info = stmt.run(u, now);
+      if (Number(info.changes) > 0) {
+        inserted.push(u);
+      }
+    }
+    db.exec('COMMIT');
+    if (inserted.length > 0) {
+      invalidateStatsCache();
+    }
+    return inserted;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function getPreflightCandidateUrls(limit = 3): Array<{ url: string }> {
+  return db
+    .prepare(
+      `
+      SELECT url FROM sitemap_entries
+      ORDER BY
+        CASE
+          WHEN url GLOB '*://*/*/*/*' THEN 0
+          WHEN lower(url) LIKE '%episode%' OR lower(url) LIKE '%vostfr%' OR lower(url) LIKE '%-vf%' OR lower(url) LIKE '%/film%' THEN 1
+          ELSE 2
+        END ASC,
+        discovered_at DESC
+      LIMIT ?
+    `
+    )
+    .all(limit) as Array<{ url: string }>;
+}
+
 export function markSitemapEntryScanned(
   url: string,
   scanStatus: 'extracted' | 'empty' | 'error'
@@ -539,14 +581,14 @@ export function markSitemapEntryScanned(
 export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<{ url: string; lastmod: string | null }> {
   const priorityExpr = `
     CASE
-      WHEN s.url GLOB '*://*/*/*/*'
-        OR lower(s.url) LIKE '%episode%'
+      WHEN s.url GLOB '*://*/*/*/*' THEN 0
+      WHEN lower(s.url) LIKE '%episode%'
         OR lower(s.url) LIKE '%chapitre%'
         OR lower(s.url) LIKE '%vostfr%'
         OR lower(s.url) LIKE '%-vf%'
         OR lower(s.url) LIKE '%/film%'
-      THEN 0
-      ELSE 1
+      THEN 1
+      ELSE 2
     END ASC
   `;
   if (forceRescan) {

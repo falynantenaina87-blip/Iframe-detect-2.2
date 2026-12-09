@@ -173,22 +173,17 @@ export function filterSitemapEntries(
 const NON_MEDIA_SITEMAP_RE =
   /\/(?:category|categories|tag|post_tag|tags|genre|genres|author|users|page|wp-sitemap-users|wp-sitemap-taxonomies|wp-manga-genre|wp-manga-release|wp-manga-author|wp-manga-artist)[^/]*\.xml/i;
 const CHAPTER_EPISODE_SITEMAP_RE = /(?:chapters?|episodes?)-sitemap\d*\.xml/i;
-const SERIES_OVERVIEW_SITEMAP_RE = /\/(?:wp-)?(?:manga|series?|animes?)-sitemap\d*\.xml/i;
 
 /**
- * Drops taxonomy/editorial sitemaps and skips series-overview sitemaps (which only hold trailers)
- * whenever chapter/episode sitemaps are present, sorting episode/film sitemaps first.
+ * Drops taxonomy/editorial sitemaps and sorts episode/chapter sitemaps first,
+ * film/post sitemaps second, and series/anime overview sitemaps third (never dropped,
+ * so anime whose episodes are missing from chapter sitemaps still get discovered).
  */
 export function prioritizeAndFilterSubSitemaps(subSitemaps: string[]): string[] {
   const unique = Array.from(new Set(subSitemaps));
   const nonTaxonomy = unique.filter((u) => !NON_MEDIA_SITEMAP_RE.test(u));
-  const hasEpisodeSitemaps = nonTaxonomy.some((u) => CHAPTER_EPISODE_SITEMAP_RE.test(u));
 
-  const filtered = hasEpisodeSitemaps
-    ? nonTaxonomy.filter((u) => !SERIES_OVERVIEW_SITEMAP_RE.test(u))
-    : nonTaxonomy;
-
-  return filtered.sort((a, b) => {
+  return nonTaxonomy.sort((a, b) => {
     const score = (u: string) => {
       if (CHAPTER_EPISODE_SITEMAP_RE.test(u)) return 0;
       if (/(?:film|movie|post|video)-sitemap/i.test(u)) return 1;
@@ -202,15 +197,18 @@ const TRAILER_CONTEXT_RE = /\b(trailer|bande[-_\s]?annonce|teaser|promo|preview)
 const NON_PLAYER_URL_RE =
   /\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|json|xml|txt|pdf)(?:[?#]|$)|\/(?:wp-content|wp-includes|wp-admin|wp-json|feed|comments)\b/i;
 const EMBED_LIKE_URL_RE =
-  /\/(?:embed[^/]*|e|v|f|d|player|video|stream|watch)\/|embed-[a-z0-9_-]+|shell\.php\?videoid=/i;
+  /\/(?:embed[^/]*|e|v|f|d|s|w|player|video|stream|watch)\/|embed-[a-z0-9_-]+|shell\.php\?videoid=|video_ext\.php/i;
+const IGNORED_SCRIPT_URL_HOSTS_RE =
+  /(?:^|\.)(?:jquery\.com|getbootstrap\.com|cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|ajax\.googleapis\.com|google\.com|gstatic\.com|w3\.org|schema\.org|wordpress\.org|gravatar\.com|twitter\.com|x\.com|instagram\.com|tiktok\.com|discord\.gg|discord\.com|t\.me)$/i;
 
 function decodeBase64Safe(raw: string): string | null {
-  const cleaned = raw.trim();
-  if (cleaned.length < 12 || cleaned.length > 4000 || /[^A-Za-z0-9+/=_ -]/.test(cleaned)) {
+  const cleaned = raw.replace(/\s+/g, '').trim();
+  if (cleaned.length < 12 || cleaned.length > 8000 || /[^A-Za-z0-9+/=_-]/.test(cleaned)) {
     return null;
   }
   try {
-    const decoded = Buffer.from(cleaned, 'base64').toString('utf8');
+    const normalizedB64 = cleaned.replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = Buffer.from(normalizedB64, 'base64').toString('utf8');
     if (/^https?:\/\/[^\s"'<>]+$/i.test(decoded.trim()) || /<iframe\b/i.test(decoded)) {
       return decoded;
     }
@@ -231,6 +229,100 @@ function unescapeJsStringLiterals(code: string): string {
     .replace(/\\'/g, "'");
 }
 
+function extractBalancedBlock(code: string, openIdx: number): string | null {
+  const openChar = code[openIdx];
+  const closeChar = openChar === '{' ? '}' : openChar === '[' ? ']' : '';
+  if (!closeChar) return null;
+
+  let depth = 0;
+  let inQuote: string | null = null;
+  let escaped = false;
+  const maxLen = Math.min(code.length, openIdx + 200_000);
+
+  for (let i = openIdx; i < maxLen; i++) {
+    const ch = code[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inQuote) {
+      if (ch === '\\') {
+        escaped = true;
+      } else if (ch === inQuote) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inQuote = ch;
+    } else if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) {
+        return code.slice(openIdx, i + 1);
+      }
+    }
+  }
+  return null;
+}
+
+function normalizeJsLiteralToJson(raw: string): string {
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') {
+        escaped = true;
+        out += ch;
+      } else if (ch === '"') {
+        inDouble = false;
+        out += ch;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') {
+        escaped = true;
+        out += ch;
+      } else if (ch === "'") {
+        inSingle = false;
+        out += '"';
+      } else if (ch === '"') {
+        out += '\\"';
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+    } else if (ch === "'") {
+      inSingle = true;
+      out += '"';
+    } else {
+      out += ch;
+    }
+  }
+
+  return out
+    .replace(/,\s*([\]}])/g, '$1')
+    .replace(/([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g, '$1"$2":');
+}
+
 function tryParseJsonArrayOrObject(raw: string): unknown[] {
   const results: unknown[] = [];
   const trimmed = raw.trim();
@@ -240,9 +332,20 @@ function tryParseJsonArrayOrObject(raw: string): unknown[] {
     if (Array.isArray(parsed)) return parsed;
     if (parsed && typeof parsed === 'object') {
       const collected: unknown[] = [];
-      for (const val of Object.values(parsed as Record<string, unknown>)) {
-        if (Array.isArray(val)) collected.push(...val);
-        else if (val && typeof val === 'object') collected.push(val);
+      for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (Array.isArray(val)) {
+          for (const entry of val) {
+            if (typeof entry === 'string') {
+              collected.push({ server: key, url: entry });
+            } else if (entry && typeof entry === 'object') {
+              collected.push({ server: key, ...(entry as Record<string, unknown>) });
+            }
+          }
+        } else if (val && typeof val === 'object') {
+          collected.push({ server: key, ...(val as Record<string, unknown>) });
+        } else if (typeof val === 'string') {
+          collected.push({ server: key, url: val });
+        }
       }
       return collected.length > 0 ? collected : [parsed];
     }
@@ -252,15 +355,9 @@ function tryParseJsonArrayOrObject(raw: string): unknown[] {
   try {
     return extractFromParsed(JSON.parse(trimmed));
   } catch {
-    // Normalize common JS object literal syntax (unquoted keys, single quotes, trailing commas)
     try {
-      const normalized = trimmed
-        .replace(/,\s*([\]}])/g, '$1')
-        .replace(/([{,]\s*)([a-zA-Z0-9_]+)\s*:/g, '$1"$2":')
-        .replace(/'([^'\\]*)'/g, '"$1"');
-      return extractFromParsed(JSON.parse(normalized));
+      return extractFromParsed(JSON.parse(normalizeJsLiteralToJson(trimmed)));
     } catch {
-      // Fallback regex extraction of URLs inside JS object literals
       const urlMatches = trimmed.match(/https?:\/\/[^\s"'<>\\]+/g) || [];
       for (const u of urlMatches) {
         results.push({ url: u });
@@ -268,6 +365,174 @@ function tryParseJsonArrayOrObject(raw: string): unknown[] {
     }
   }
   return results;
+}
+
+/**
+ * Extracts all episode/chapter links from Madara/WordPress anime overview & episode pages
+ * (chapter lists, selectpicker_chapter dropdowns, next/prev buttons, and same-series paths).
+ */
+export function discoverEpisodeUrlsFromHtml(html: string, pageUrl: string): string[] {
+  const $ = cheerio.load(html);
+  const discovered = new Set<string>();
+
+  let parsedPage: URL;
+  try {
+    parsedPage = new URL(pageUrl);
+  } catch {
+    return [];
+  }
+
+  const pageHost = parsedPage.hostname.toLowerCase();
+  const cleanSegments = parsedPage.pathname.split('/').filter(Boolean);
+  // Series root path: e.g. /anime/red-river (first 2 segments when starting with anime/series/manga/film)
+  const seriesRootPath =
+    cleanSegments.length >= 2 && /^(?:animes?|series?|mangas?|films?|drama|cartoons?)$/i.test(cleanSegments[0])
+      ? `/${cleanSegments[0]}/${cleanSegments[1]}/`
+      : null;
+
+  const addCandidateUrl = (rawHref: string | undefined) => {
+    const trimmed = (rawHref || '').trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('javascript:')) return;
+    try {
+      const u = new URL(trimmed, parsedPage.href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      if (u.hostname.toLowerCase() !== pageHost) return;
+      if (EDITORIAL_URL_PATTERNS.some((re) => re.test(u.pathname))) return;
+      if (NON_PLAYER_URL_RE.test(u.href)) return;
+      u.hash = '';
+      // Skip host-switch query params (e.g. ?host=LECTEUR+MOON) when discovering episodes
+      if (u.searchParams.has('host') || u.searchParams.has('server') || u.searchParams.has('lecteur')) {
+        u.search = '';
+      }
+      const normPath = u.pathname.replace(/\/+$/, '');
+      if (!normPath || normPath === parsedPage.pathname.replace(/\/+$/, '')) return;
+      if (seriesRootPath && normPath === seriesRootPath.replace(/\/+$/, '')) return;
+      discovered.add(u.href);
+    } catch {
+      // Ignore malformed href
+    }
+  };
+
+  // 1. Madara chapter listings & next/prev navigation
+  $(
+    '.wp-manga-chapter a, .listing-chapters_wrap a, .version-chap a, .chapter-list a, .episodes-list a, .episode-list a, a.next_page, a.prev_page, a[rel="next"], a[rel="prev"]'
+  ).each((_, el) => {
+    addCandidateUrl($(el).attr('href'));
+  });
+
+  // 2. Madara chapter dropdown (select.c-selectpicker.selectpicker_chapter)
+  $('select.selectpicker_chapter, select[class*="chapter" i], select[name*="chapter" i], select[class*="episode" i]').each(
+    (_, selEl) => {
+      $(selEl)
+        .find('option')
+        .each((__, optEl) => {
+          const $opt = $(optEl);
+          const redirect = $opt.attr('data-redirect') || $opt.attr('data-url') || $opt.attr('data-href');
+          if (redirect) {
+            addCandidateUrl(redirect);
+            return;
+          }
+          const val = ($opt.attr('value') || '').trim();
+          if (!val) return;
+          if (/^https?:\/\//i.test(val) || val.startsWith('/')) {
+            addCandidateUrl(val);
+          } else if (seriesRootPath && /[a-z]/i.test(val) && val.includes('-')) {
+            addCandidateUrl(`${seriesRootPath}${val.replace(/^\/+/, '')}/`);
+          }
+        });
+    }
+  );
+
+  // 3. Any same-series deeper links on the page (e.g. /anime/bleach-vf/bleach-001-vf/)
+  if (seriesRootPath) {
+    const rootLower = seriesRootPath.toLowerCase();
+    $('a[href]').each((_, el) => {
+      const href = $(el).attr('href');
+      if (!href) return;
+      try {
+        const u = new URL(href, parsedPage.href);
+        const pLower = u.pathname.toLowerCase();
+        if (u.hostname.toLowerCase() === pageHost && pLower.startsWith(rootLower) && pLower.length > rootLower.length) {
+          addCandidateUrl(u.href);
+        }
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  return Array.from(discovered);
+}
+
+/**
+ * Extracts anime/series listing & directory links from a homepage or catalogue page
+ * (e.g. /liste-danimes/, /nouveaux-ajouts/, /anime/<slug>/).
+ */
+export function discoverDirectoryLinksFromHtml(html: string, baseUrl: string): {
+  directoryPages: string[];
+  mediaPages: string[];
+} {
+  const $ = cheerio.load(html);
+  const directoryPages = new Set<string>();
+  const mediaPages = new Set<string>();
+
+  let baseParsed: URL;
+  try {
+    baseParsed = new URL(baseUrl);
+  } catch {
+    return { directoryPages: [], mediaPages: [] };
+  }
+  const baseHost = baseParsed.hostname.toLowerCase();
+
+  $('a[href]').each((_, el) => {
+    const href = ($(el).attr('href') || '').trim();
+    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+    try {
+      const u = new URL(href, baseParsed.href);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      if (u.hostname.toLowerCase() !== baseHost) return;
+      u.hash = '';
+      if (EDITORIAL_URL_PATTERNS.some((re) => re.test(u.pathname))) return;
+      if (NON_PLAYER_URL_RE.test(u.href)) return;
+
+      const p = u.pathname.toLowerCase();
+      if (/\/(?:liste[-_]?d?animes?|nouveaux[-_]?ajouts|catalogue|animes|series|films)\/?$/i.test(p)) {
+        directoryPages.add(u.href);
+      } else if (/\/(?:animes?|series?|films?|mangas?|episodes?)\/[^/]+/i.test(p)) {
+        mediaPages.add(u.href);
+      }
+    } catch {
+      // ignore
+    }
+  });
+
+  return {
+    directoryPages: Array.from(directoryPages),
+    mediaPages: Array.from(mediaPages),
+  };
+}
+
+function extractMadaraMangaId($: cheerio.CheerioAPI, html: string): string | null {
+  const holderId =
+    $('#manga-chapters-holder').attr('data-id') ||
+    $('[data-id].wp-manga-chapters-listing, [data-manga-id]').first().attr('data-id') ||
+    $('[data-manga-id]').first().attr('data-manga-id');
+  if (holderId && /^\d+$/.test(holderId.trim())) {
+    return holderId.trim();
+  }
+
+  const bodyCls = $('body').attr('class') || '';
+  const postClsMatch = bodyCls.match(/\bpostid-(\d+)\b/);
+  if (postClsMatch) return postClsMatch[1];
+
+  const shortlink = $('link[rel="shortlink"]').attr('href') || '';
+  const slMatch = shortlink.match(/[?&]p=(\d+)/);
+  if (slMatch) return slMatch[1];
+
+  const scriptMatch = html.match(/manga[_-]?id["']?\s*[:=]\s*["']?(\d{2,9})["']?/i);
+  if (scriptMatch) return scriptMatch[1];
+
+  return null;
 }
 
 export function extractPlayersFromHtml(html: string, pageUrl: string): ExtractedMediaResult {
@@ -287,6 +552,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
   const candidates: ExtractedPlayerCandidate[] = [];
   const resolveEndpoints: string[] = [];
   const hostOptions: HostSelectOption[] = [];
+  let totalHostOptionsCount = 0;
 
   let pageHost = '';
   let pagePathname = '';
@@ -306,7 +572,24 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     qualHint?: string
   ) => {
     if (!rawUrl) return;
-    const decodedB64 = decodeBase64Safe(rawUrl);
+    const trimmedRaw = rawUrl.trim();
+    if (!trimmedRaw) return;
+
+    // Support raw HTML "<iframe ...>" strings stored directly in JS maps or data attributes
+    if (/<iframe\b/i.test(trimmedRaw)) {
+      const $b = cheerio.load(trimmedRaw);
+      $b('iframe').each((_, f) => {
+        pushCandidate(
+          $b(f).attr('src') || $b(f).attr('data-src') || $b(f).attr('data-lazy-src'),
+          serverHint,
+          langHint,
+          qualHint
+        );
+      });
+      return;
+    }
+
+    const decodedB64 = decodeBase64Safe(trimmedRaw);
     if (decodedB64) {
       if (/<iframe\b/i.test(decodedB64)) {
         const $b = cheerio.load(decodedB64);
@@ -341,7 +624,8 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     }
 
     const fournisseur = normalizeProvider(resolved, serverHint);
-    const langue = normalizeLanguage(`${langHint || ''} ${serverHint || ''} ${rawTitle} ${pagePathname}`);
+    const hintLang = normalizeLanguage(`${langHint || ''} ${serverHint || ''}`);
+    const langue = hintLang !== 'Inconnue' ? hintLang : normalizeLanguage(`${rawTitle} ${pagePathname}`);
     const qualite = normalizeQuality(`${qualHint || ''} ${serverHint || ''} ${resolved}`);
     const nom_serveur = normalizeServerName(serverHint, fournisseur, candidates.length);
 
@@ -361,7 +645,9 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       $el.attr('src') ||
       $el.attr('data-src') ||
       $el.attr('data-lazy-src') ||
-      $el.attr('data-litespeed-src');
+      $el.attr('data-litespeed-src') ||
+      $el.attr('data-original') ||
+      $el.attr('data-url');
     const trailerAttr = `${$el.attr('id') || ''} ${$el.attr('class') || ''} ${$el.attr('title') || ''} ${
       $el.closest('[id*="trailer" i], [class*="trailer" i], [class*="bande-annonce" i]').attr('class') || ''
     }`;
@@ -375,9 +661,9 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     pushCandidate(src, serverAttr, langAttr || parentText.slice(0, 120), qualAttr);
   });
 
-  // 2. <noscript> & <template> iframe fallbacks
-  $('noscript, template').each((_, el) => {
-    const inner = $(el).html() || '';
+  // 2. <noscript>, <template>, and <textarea> iframe fallbacks
+  $('noscript, template, textarea').each((_, el) => {
+    const inner = $(el).html() || $(el).text() || '';
     if (inner.includes('<iframe') || inner.includes('data-src')) {
       const $inner = cheerio.load(inner);
       $inner('iframe').each((__, iframeEl) => {
@@ -389,7 +675,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
 
   // 3. Player selector buttons / tabs / data attributes (including JSON data-hosts / data-sources)
   $(
-    '[data-src]:not(iframe):not(img):not(script), [data-url], [data-embed], [data-iframe], [data-link], [data-player-url], [data-hosts], [data-sources], .player-option, .server-item'
+    '[data-src]:not(iframe):not(img):not(script), [data-url], [data-embed], [data-iframe], [data-link], [data-player-url], [data-hosts], [data-sources], [data-video], [data-content], .player-option, .server-item, .host-option'
   ).each((_, el) => {
     const $el = $(el);
     const rawJsonAttr = $el.attr('data-hosts') || $el.attr('data-sources');
@@ -408,10 +694,17 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       }
     }
 
+    const contentAttr = $el.attr('data-content') || '';
+    if (contentAttr.includes('<iframe')) {
+      const label = $el.attr('data-server') || $el.text().replace(/\s+/g, ' ').trim();
+      pushCandidate(contentAttr, label, label, label);
+    }
+
     const url =
       $el.attr('data-iframe') ||
       $el.attr('data-embed') ||
       $el.attr('data-player-url') ||
+      $el.attr('data-video') ||
       $el.attr('data-url') ||
       $el.attr('data-src') ||
       $el.attr('data-link');
@@ -422,6 +715,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
   });
 
   // 4. Multi-host <select> / <option> selectors (e.g., Madara select.selectpicker.host-select)
+  const seenHostSelectKeys = new Set<string>();
   $('select').each((_, selEl) => {
     const $sel = $(selEl);
     const cls = ($sel.attr('class') || '').toLowerCase();
@@ -440,19 +734,35 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       /host|server|player|lecteur|mirror|source/i.test(`${cls} ${nameAttr} ${optionTexts}`);
     if (!isHostSelector) return;
 
-    const paramName = ($sel.attr('name') || 'host').trim() || 'host';
-    const seenOptionVals = new Set<string>();
+    // Madara often renders the host-select twice (top & bottom). Deduplicate options across clones.
+    const validOpts = $opts.filter((__, o) => {
+      const t = $(o).text().trim().toLowerCase();
+      return Boolean(t) && !/^(?:--|choisir|select|server)/i.test(t);
+    });
+    if (validOpts.length > totalHostOptionsCount) {
+      totalHostOptionsCount = validOpts.length;
+    }
 
-    $opts.each((__, optEl) => {
+    const paramName = ($sel.attr('name') || 'host').trim() || 'host';
+
+    validOpts.each((__, optEl) => {
       const $opt = $(optEl);
       const label = $opt.text().replace(/\s+/g, ' ').trim();
       const val = ($opt.attr('value') || label).trim();
       const attribs = optEl.attribs || {};
 
-      // Inspect every attribute on <option> for direct embed URLs, base64, embedded iframes, or same-host switcher URLs
+      // Inspect every attribute on <option> for direct embed URLs, base64, embedded iframes, or same-host switcher URLs (including relative ?host=...)
       for (const [attrKey, attrVal] of Object.entries(attribs)) {
         if (!attrVal) continue;
-        if (/^https?:\/\//i.test(attrVal) || attrVal.startsWith('//') || /^aHR0c|^PGlmcmFtZQ/i.test(attrVal)) {
+        const looksRelativeSwitch =
+          /^(?:\?|\.\.?\/|\/)[^\s"'<>]+$/.test(attrVal) &&
+          (/(?:host|server|lecteur|player|t)=/i.test(attrVal) || attrKey === 'data-redirect' || attrKey === 'data-url');
+        if (
+          looksRelativeSwitch ||
+          /^https?:\/\//i.test(attrVal) ||
+          attrVal.startsWith('//') ||
+          /^aHR0c|^PGlmcmFtZQ/i.test(attrVal)
+        ) {
           const resolvedOpt = resolveSafeUrl(attrVal, pageUrl);
           let isSameHostPage = false;
           if (resolvedOpt && pageHost) {
@@ -465,29 +775,45 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
               isSameHostPage = false;
             }
           }
-          if (isSameHostPage && resolvedOpt && !seenOptionVals.has(resolvedOpt)) {
-            seenOptionVals.add(resolvedOpt);
+          if (isSameHostPage && resolvedOpt && !seenHostSelectKeys.has(resolvedOpt)) {
+            seenHostSelectKeys.add(resolvedOpt);
             hostOptions.push({ paramName: '__url__', value: resolvedOpt, label: label || attrKey });
           } else {
             pushCandidate(attrVal, label || attrKey, label, label);
           }
         } else if (attrVal.includes('<iframe')) {
-          const $frag = cheerio.load(attrVal);
-          $frag('iframe').each((___, f) => pushCandidate($frag(f).attr('src'), label));
+          pushCandidate(attrVal, label, label, label);
         }
       }
 
-      if (val && !seenOptionVals.has(val) && !/^https?:\/\//i.test(val) && !$opt.is('[selected]')) {
-        seenOptionVals.add(val);
+      const key = `${paramName}:${val}`;
+      if (val && !seenHostSelectKeys.has(key) && !/^https?:\/\//i.test(val) && !$opt.is('[selected]')) {
+        seenHostSelectKeys.add(key);
         hostOptions.push({ paramName, value: val, label: label || val });
       }
     });
   });
 
-  // 5. Deep <script> extraction: JSON objects, unescaped slashes, base64 atob(), inline iframes & embed URLs
+  // 5. Deep <script> extraction: JSON objects, balanced JS literals, unescaped slashes, base64 atob(), inline iframes & embed URLs
   $('script').each((_, el) => {
     const rawCode = $(el).html() || '';
     if (!rawCode) return;
+
+    const scriptType = ($(el).attr('type') || '').toLowerCase();
+    if (scriptType === 'application/json' || scriptType === 'application/ld+json') {
+      for (const item of tryParseJsonArrayOrObject(rawCode)) {
+        if (item && typeof item === 'object') {
+          const obj = item as Record<string, unknown>;
+          pushCandidate(
+            (obj.url || obj.src || obj.iframe || obj.embed || obj.link) as string | undefined,
+            (obj.server || obj.host || obj.name || obj.label) as string | undefined,
+            (obj.lang || obj.language || obj.langue) as string | undefined,
+            (obj.quality || obj.qualite) as string | undefined
+          );
+        }
+      }
+      return;
+    }
 
     const code = unescapeJsStringLiterals(rawCode);
 
@@ -502,29 +828,32 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       }
     }
 
-    // 5a. Decode atob("...") base64 payloads inside scripts
-    const atobRe = /atob\s*\(\s*["']([A-Za-z0-9+/=]{12,})["']\s*\)/g;
+    // 5a. Decode atob("...") base64 payloads inside scripts (allowing whitespace/newlines)
+    const atobRe = /atob\s*\(\s*["']([A-Za-z0-9+/=_\s-]{12,})["']\s*\)/g;
     let bMatch: RegExpExecArray | null;
     while ((bMatch = atobRe.exec(code)) !== null) {
       pushCandidate(bMatch[1]);
     }
 
-    // 5b. Inline <iframe ... src="..."> HTML strings inside scripts
-    const inlineIframeRe = /<iframe[^>]+src=["']([^"']+)["'][^>]*>/gi;
+    // 5b. Inline <iframe ... src/data-src="..."> HTML strings inside scripts
+    const inlineIframeRe = /<iframe[^>]+(?:src|data-src)=["']([^"']+)["'][^>]*>/gi;
     let ifMatch: RegExpExecArray | null;
     while ((ifMatch = inlineIframeRe.exec(code)) !== null) {
-      const startCtx = Math.max(0, ifMatch.index - 80);
+      const startCtx = Math.max(0, ifMatch.index - 100);
       const nearby = code.slice(startCtx, ifMatch.index + ifMatch[0].length);
       const hintMatch = nearby.match(/(?:LECTEUR|PLAYER|SERVER)\s+[A-Z0-9_-]+/i);
       pushCandidate(ifMatch[1], hintMatch?.[0]);
     }
 
-    // 5c. Named & generic JS object/array assignments holding player objects
-    const varRegex =
-      /(?:thisChapterSources|playerSources|videoSources|lecteurs|embeds|sources|hosts|servers|players|chapterHosts)\s*=\s*(\[[\s\S]*?\]|\{[\s\S]*?\})\s*(?:;|\n|$)/gi;
+    // 5c. Balanced JS object/array assignments holding player objects or host maps
+    const varAssignRe =
+      /(?:thisChapterSources|playerSources|videoSources|lecteurs|embeds|sources|hosts|servers|players|chapterHosts|hostMap|hostsMap|chapter_sources|all_hosts|video_hosts|mirrors)\s*=\s*([\[{])/gi;
     let m: RegExpExecArray | null;
-    while ((m = varRegex.exec(code)) !== null) {
-      const items = tryParseJsonArrayOrObject(m[1]);
+    while ((m = varAssignRe.exec(code)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const balanced = extractBalancedBlock(code, openIdx);
+      if (!balanced) continue;
+      const items = tryParseJsonArrayOrObject(balanced);
       for (const item of items) {
         if (typeof item === 'string') {
           pushCandidate(item);
@@ -535,7 +864,8 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
             (obj.src as string) ||
             (obj.iframe as string) ||
             (obj.embed as string) ||
-            (obj.link as string);
+            (obj.link as string) ||
+            (obj.html as string);
           const srv = (obj.server as string) || (obj.host as string) || (obj.name as string) || (obj.label as string);
           const lng = (obj.lang as string) || (obj.language as string) || (obj.langue as string);
           const ql = (obj.quality as string) || (obj.qualite as string);
@@ -544,22 +874,45 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       }
     }
 
-    // 5d. Key-value host pairs ("LECTEUR MOON": "https://...") or external embed URLs inside player scripts
-    const hostPairRe = /["']((?:LECTEUR|PLAYER|SERVER|HOST)[^"']{0,32})["']\s*[:=]\s*["'](https?:\/\/[^"']+)["']/gi;
+    // 5d. Key-value host pairs ("LECTEUR MOON": "https://..." or "<iframe...>" or base64)
+    const hostPairRe =
+      /["']((?:LECTEUR|PLAYER|SERVER|HOST)[^"']{0,32})["']\s*[:=]\s*["']((?:https?:\/\/|\/\/|<iframe|aHR0c|PGlmcmFtZQ)[^"']+)["']/gi;
     let hpMatch: RegExpExecArray | null;
     while ((hpMatch = hostPairRe.exec(code)) !== null) {
-      pushCandidate(hpMatch[2], hpMatch[1]);
+      pushCandidate(hpMatch[2], hpMatch[1], hpMatch[1], hpMatch[1]);
     }
 
-    if (/host-select|LECTEUR|embed|iframe|player|switchHost|changeHost|chapter/i.test(code)) {
+    // 5e. External embed URLs inside player-related scripts
+    if (/host-select|LECTEUR|embed|iframe|player|switchHost|changeHost|chapter|reading-content/i.test(code)) {
       const urlMatches = code.match(/https?:\/\/[^\s"'<>\\`]+/g) || [];
       for (const u of urlMatches) {
-        if (EMBED_LIKE_URL_RE.test(u)) {
-          pushCandidate(u);
+        try {
+          const parsedU = new URL(u);
+          const h = parsedU.hostname.toLowerCase();
+          if (h === pageHost) continue;
+          if (IGNORED_SCRIPT_URL_HOSTS_RE.test(h)) continue;
+          if (NON_PLAYER_URL_RE.test(u)) continue;
+          if (EMBED_LIKE_URL_RE.test(u) || /LECTEUR|switchHost|host-select|reading-content/i.test(code)) {
+            // In broad player scripts, keep strict embed-like paths unless near a LECTEUR keyword
+            if (EMBED_LIKE_URL_RE.test(u)) {
+              pushCandidate(u);
+            } else {
+              const idx = code.indexOf(u);
+              const ctx = code.slice(Math.max(0, idx - 80), idx + u.length + 40);
+              if (/lecteur|player|iframe|embed|host|server|mirror/i.test(ctx)) {
+                pushCandidate(u);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed URL
         }
       }
     }
   });
+
+  const discoveredEpisodeUrls = discoverEpisodeUrlsFromHtml(html, pageUrl);
+  const madaraMangaId = extractMadaraMangaId($, html);
 
   return {
     ...media,
@@ -567,6 +920,9 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     lecteurs: deduplicatePlayers(candidates),
     resolveEndpoints,
     hostOptions,
+    totalHostOptionsCount: totalHostOptionsCount > 0 ? totalHostOptionsCount : undefined,
+    discoveredEpisodeUrls,
+    madaraMangaId,
   };
 }
 
