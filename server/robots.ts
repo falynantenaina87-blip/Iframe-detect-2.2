@@ -14,6 +14,7 @@ import {
   getUrlsForExtraction,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
+  markSitemapEntryScanned,
   saveAutopilotConfig,
   setSitemapMeta,
   touchLecteurVerification,
@@ -27,6 +28,7 @@ import {
   filterSitemapEntries,
   parseHlsResolution,
   parseSitemapXml,
+  prioritizeAndFilterSubSitemaps,
   probeEmbedAvailability,
 } from './extractor.ts';
 import {
@@ -337,12 +339,16 @@ class RobotManager {
   }
 
   // --- Unit Test on 1 URL (supports demo:// or external HTTP/HTTPS) ---
-  public async extractSingleUrlPreview(rawUrl: string): Promise<{
+  public async extractSingleUrlPreview(
+    rawUrl: string,
+    opts: { persist?: boolean; lastmod?: string | null } = {}
+  ): Promise<{
     result: ExtractedMediaResult;
     httpStatus: number;
     blockedReason: string | null;
     saved: boolean;
   }> {
+    const shouldPersist = opts.persist !== false;
     let html = '';
     let httpStatus = 200;
     let finalUrl = rawUrl.trim();
@@ -398,23 +404,83 @@ class RobotManager {
       }
     }
 
+    // Probe ?host=<option> (or direct same-host switch URLs) when <select class="host-select"> has multiple hosts not already in static HTML
+    const hostOptions = result.hostOptions || [];
+    if (
+      !isDemoUrl(finalUrl) &&
+      hostOptions.length > 0 &&
+      result.lecteurs.length < Math.max(2, hostOptions.length)
+    ) {
+      const knownUrls = new Set(result.lecteurs.map((l) => l.url_iframe));
+      const baseParsed = new URL(finalUrl);
+      let probesWithoutNew = 0;
+      let anyNewFound = false;
+
+      for (const opt of hostOptions.slice(0, 6)) {
+        if (this.stopRequested) break;
+        let targetHref: string;
+        if (opt.paramName === '__url__') {
+          targetHref = opt.value;
+        } else {
+          const altUrl = new URL(baseParsed.href);
+          altUrl.searchParams.set(opt.paramName || 'host', opt.value);
+          targetHref = altUrl.href;
+        }
+        if (targetHref === finalUrl) continue;
+
+        try {
+          const altRes = await this.fetchTextWithTimeout(targetHref, 10000);
+          if (altRes.status === 200) {
+            const altExtracted = extractPlayersFromHtml(altRes.text, altRes.finalUrl);
+            let foundNew = false;
+            for (const cand of altExtracted.lecteurs) {
+              if (!knownUrls.has(cand.url_iframe)) {
+                knownUrls.add(cand.url_iframe);
+                result.lecteurs.push({
+                  ...cand,
+                  nom_serveur: normalizeServerName(opt.label || cand.nom_serveur, cand.fournisseur, result.lecteurs.length),
+                });
+                foundNew = true;
+                anyNewFound = true;
+              }
+            }
+            if (!foundNew) {
+              probesWithoutNew++;
+              // Allow testing up to 2 options (option 0 is often the default active host) before concluding ?host= has no effect
+              if (!anyNewFound && probesWithoutNew >= 2) break;
+            }
+          } else {
+            probesWithoutNew++;
+            if (!anyNewFound && probesWithoutNew >= 2) break;
+          }
+        } catch {
+          probesWithoutNew++;
+          if (!anyNewFound && probesWithoutNew >= 2) break;
+        }
+      }
+
+      result.lecteurs = deduplicatePlayers(result.lecteurs);
+    }
+
     if (result.lecteurs.length > 0) {
-      upsertFilmAndLecteurs({
-        ...result,
-        lastmod: new Date().toISOString(),
-      });
-      this.log(
-        'success',
-        'test',
-        `Test unitaire ${result.titre} : ${result.lecteurs.length} lecteur(s) extrait(s).`
-      );
+      if (shouldPersist) {
+        upsertFilmAndLecteurs({
+          ...result,
+          lastmod: opts.lastmod ?? new Date().toISOString(),
+        });
+        this.log(
+          'success',
+          'test',
+          `Test unitaire ${result.titre} : ${result.lecteurs.length} lecteur(s) extrait(s).`
+        );
+      }
       return { result, httpStatus, blockedReason: null, saved: true };
     }
 
     return {
       result,
       httpStatus,
-      blockedReason: 'Aucun lecteur iframe détecté sur cette page.',
+      blockedReason: 'Aucun lecteur vidéo détecté (page vitrine / bande-annonce ignorée).',
       saved: false,
     };
   }
@@ -458,10 +524,10 @@ class RobotManager {
     const cfg = getAutopilotConfig();
     const profile = resolvePowerProfile(cfg.power_plan);
     const maxSitemapsByPlan: Record<typeof profile.effectivePlan, number> = {
-      free: 150,
-      starter: 300,
-      standard: 600,
-      pro: 1500,
+      free: 500,
+      starter: 1000,
+      standard: 2500,
+      pro: 5000,
     };
     const maxSitemaps = maxSitemapsByPlan[profile.effectivePlan];
     const supabaseConfigured = getSupabaseConfig().configured;
@@ -535,7 +601,8 @@ class RobotManager {
           const parsed = parseSitemapXml(xmlText, smUrl);
           xmlText = ''; // Release raw XML string immediately
 
-          for (const sub of parsed.subSitemaps) {
+          const prioritizedSubs = prioritizeAndFilterSubSitemaps(parsed.subSitemaps);
+          for (const sub of prioritizedSubs) {
             if (!visitedSitemaps.has(sub) && !queuedSitemaps.has(sub)) {
               queue.push(sub);
               queuedSitemaps.add(sub);
@@ -672,22 +739,28 @@ class RobotManager {
         this.updateProgress(processed, targets.length, activeWorkers, target.url);
 
         try {
-          const preview = await this.extractSingleUrlPreview(target.url);
+          const preview = await this.extractSingleUrlPreview(target.url, { persist: false });
           if (preview.saved) {
             const upserted = upsertFilmAndLecteurs({
               ...preview.result,
-              lastmod: target.lastmod,
+              lastmod: target.lastmod ?? new Date().toISOString(),
             });
+            markSitemapEntryScanned(target.url, 'extracted');
             saved++;
             syncFilmsBuffer.push(upserted.film);
             syncLecteursBuffer.push(...upserted.lecteurs);
             if (syncFilmsBuffer.length >= batchSize) {
               await flushSupabaseBatch();
             }
-          } else if (preview.blockedReason) {
-            this.log('warn', 'extractor', `${target.url} → ${preview.blockedReason}`);
+          } else {
+            const isBlocked = preview.httpStatus === 403 || preview.httpStatus === 429 || preview.httpStatus >= 500;
+            markSitemapEntryScanned(target.url, isBlocked ? 'error' : 'empty');
+            if (preview.blockedReason) {
+              this.log('warn', 'extractor', `${target.url} → ${preview.blockedReason}`);
+            }
           }
         } catch (err) {
+          markSitemapEntryScanned(target.url, 'error');
           this.log('error', 'extractor', `Erreur sur ${target.url} : ${err instanceof Error ? err.message : 'inconnue'}`);
         } finally {
           activeWorkers--;

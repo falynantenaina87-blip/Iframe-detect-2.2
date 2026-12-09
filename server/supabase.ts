@@ -461,7 +461,33 @@ CREATE TABLE IF NOT EXISTS public.sitemap_entries (
 CREATE INDEX IF NOT EXISTS idx_films_url_source ON public.films(url_source);
 CREATE INDEX IF NOT EXISTS idx_films_media_type_id ON public.films(media_type, id);
 CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON public.films(cle_tri);
+CREATE INDEX IF NOT EXISTS idx_films_serie_saison_ep ON public.films(titre_serie, saison, episode);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_film_statut ON public.lecteurs(film_id, statut);
 CREATE INDEX IF NOT EXISTS idx_lecteurs_film_date ON public.lecteurs(film_id, date_verification);
-CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON public.lecteurs(qualite);`;
+CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON public.lecteurs(qualite);
+
+CREATE OR REPLACE VIEW public.catalogue_complet AS
+SELECT
+  f.id AS film_id,
+  f.media_type,
+  f.titre,
+  f.titre_serie,
+  f.saison,
+  f.episode,
+  f.code_episode,
+  f.annee,
+  f.slug,
+  f.tmdb_id,
+  f.url_source,
+  l.id AS lecteur_id,
+  l.nom_serveur,
+  l.fournisseur,
+  l.langue,
+  l.qualite,
+  l.url_iframe,
+  l.statut,
+  l.date_verification
+FROM public.films f
+JOIN public.lecteurs l ON l.film_id = f.id
+ORDER BY f.media_type ASC, f.titre_serie ASC, f.saison ASC, f.episode ASC, l.id ASC;`;
 }

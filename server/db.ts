@@ -95,7 +95,9 @@ export function initSchema(): void {
     CREATE TABLE IF NOT EXISTS sitemap_entries (
       url TEXT PRIMARY KEY,
       lastmod TEXT,
-      discovered_at TEXT NOT NULL DEFAULT (datetime('now'))
+      discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+      last_scanned_at TEXT,
+      scan_status TEXT NOT NULL DEFAULT 'pending'
     );
 
     CREATE TABLE IF NOT EXISTS autopilot_config (
@@ -124,12 +126,37 @@ export function initSchema(): void {
     CREATE INDEX IF NOT EXISTS idx_films_url_source ON films(url_source);
     CREATE INDEX IF NOT EXISTS idx_films_media_type_id ON films(media_type, id);
     CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON films(cle_tri);
+    CREATE INDEX IF NOT EXISTS idx_films_serie_saison_ep ON films(titre_serie, saison, episode);
     CREATE INDEX IF NOT EXISTS idx_lecteurs_film_statut ON lecteurs(film_id, statut);
     CREATE INDEX IF NOT EXISTS idx_lecteurs_film_date ON lecteurs(film_id, date_verification);
     CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON lecteurs(qualite);
+    CREATE VIEW IF NOT EXISTS v_catalogue_complet AS
+      SELECT
+        f.id AS film_id,
+        f.media_type,
+        f.titre,
+        f.titre_serie,
+        f.saison,
+        f.episode,
+        f.code_episode,
+        f.annee,
+        f.slug,
+        f.tmdb_id,
+        f.url_source,
+        l.id AS lecteur_id,
+        l.nom_serveur,
+        l.fournisseur,
+        l.langue,
+        l.qualite,
+        l.url_iframe,
+        l.statut,
+        l.date_verification
+      FROM films f
+      JOIN lecteurs l ON l.film_id = f.id
+      ORDER BY f.media_type ASC, f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, l.id ASC;
   `);
 
-  // Safe migration for existing SQLite databases created before seconds & power_plan
+  // Safe migration for existing SQLite databases created before seconds, power_plan, and sitemap scan queue
   const apCols = db.prepare(`PRAGMA table_info(autopilot_config)`).all() as Array<{ name: string }>;
   const colNames = new Set(apCols.map((c) => c.name));
   if (!colNames.has('interval_seconds')) {
@@ -139,6 +166,16 @@ export function initSchema(): void {
   if (!colNames.has('power_plan')) {
     db.exec(`ALTER TABLE autopilot_config ADD COLUMN power_plan TEXT NOT NULL DEFAULT 'auto';`);
   }
+
+  const smCols = db.prepare(`PRAGMA table_info(sitemap_entries)`).all() as Array<{ name: string }>;
+  const smColNames = new Set(smCols.map((c) => c.name));
+  if (!smColNames.has('last_scanned_at')) {
+    db.exec(`ALTER TABLE sitemap_entries ADD COLUMN last_scanned_at TEXT;`);
+  }
+  if (!smColNames.has('scan_status')) {
+    db.exec(`ALTER TABLE sitemap_entries ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'pending';`);
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_sitemap_scan_queue ON sitemap_entries(last_scanned_at, discovered_at);`);
 
   const defaultPlan = normalizePlanTier(process.env.RENDER_PLAN || 'auto');
   const defaultProfile = resolvePowerProfile(defaultPlan);
@@ -196,7 +233,9 @@ export function getPendingUrlsCount(): number {
       SELECT COUNT(*) AS cnt
       FROM sitemap_entries s
       LEFT JOIN films f ON f.url_source = s.url
-      WHERE f.id IS NULL OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
+      WHERE s.last_scanned_at IS NULL
+         OR (f.id IS NULL AND s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
+         OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
     `
     )
     .get() as { cnt: number };
@@ -488,10 +527,33 @@ export function getSitemapMetaAll(): Record<string, string> {
   return out;
 }
 
+export function markSitemapEntryScanned(
+  url: string,
+  scanStatus: 'extracted' | 'empty' | 'error'
+): void {
+  db.prepare(
+    `UPDATE sitemap_entries SET last_scanned_at = ?, scan_status = ? WHERE url = ?`
+  ).run(new Date().toISOString(), scanStatus, url);
+}
+
 export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<{ url: string; lastmod: string | null }> {
+  const priorityExpr = `
+    CASE
+      WHEN s.url GLOB '*://*/*/*/*'
+        OR lower(s.url) LIKE '%episode%'
+        OR lower(s.url) LIKE '%chapitre%'
+        OR lower(s.url) LIKE '%vostfr%'
+        OR lower(s.url) LIKE '%-vf%'
+        OR lower(s.url) LIKE '%/film%'
+      THEN 0
+      ELSE 1
+    END ASC
+  `;
   if (forceRescan) {
     return db
-      .prepare('SELECT url, lastmod FROM sitemap_entries ORDER BY discovered_at ASC LIMIT ?')
+      .prepare(
+        `SELECT url, lastmod FROM sitemap_entries s ORDER BY ${priorityExpr}, s.discovered_at ASC LIMIT ?`
+      )
       .all(limit) as Array<{ url: string; lastmod: string | null }>;
   }
   return db
@@ -500,8 +562,13 @@ export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<
       SELECT s.url, s.lastmod
       FROM sitemap_entries s
       LEFT JOIN films f ON f.url_source = s.url
-      WHERE f.id IS NULL OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
-      ORDER BY s.discovered_at ASC
+      WHERE s.last_scanned_at IS NULL
+         OR (f.id IS NULL AND s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
+         OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
+      ORDER BY
+        CASE WHEN s.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
+        ${priorityExpr},
+        s.discovered_at ASC
       LIMIT ?
     `
     )
@@ -570,7 +637,7 @@ export function queryCatalogue(params: CatalogQueryParams): {
          FROM lecteurs l
          JOIN films f ON f.id = l.film_id
          ${whereSql}
-         ORDER BY f.cle_tri ASC, l.id ASC
+         ORDER BY f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.cle_tri ASC, l.id ASC
          LIMIT ? OFFSET ?`
       )
       .all(...args, pageSize, offset) as unknown as FlatLecteurRow[];
@@ -611,7 +678,7 @@ export function queryCatalogue(params: CatalogQueryParams): {
   const films = db
     .prepare(
       `SELECT f.* FROM films f ${whereSql}
-       ORDER BY f.cle_tri ASC, f.id DESC
+       ORDER BY f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.cle_tri ASC, f.id DESC
        LIMIT ? OFFSET ?`
     )
     .all(...args, pageSize, offset) as unknown as FilmRecord[];
@@ -665,19 +732,37 @@ export function iterateFlatLinksForExport(): IterableIterator<Record<string, unk
   return db
     .prepare(
       `SELECT f.id AS film_id, f.media_type, f.titre, f.titre_serie, f.saison, f.episode,
-              f.code_episode, f.annee, f.url_source,
+              f.code_episode, f.annee, f.slug, f.tmdb_id, f.url_source,
               l.id AS lecteur_id, l.nom_serveur, l.fournisseur, l.langue, l.qualite,
               l.url_iframe, l.date_verification
        FROM lecteurs l
        JOIN films f ON f.id = l.film_id
-       ORDER BY f.cle_tri ASC, l.id ASC`
+       ORDER BY f.media_type ASC, f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.cle_tri ASC, l.id ASC`
     )
     .iterate() as IterableIterator<Record<string, unknown>>;
 }
 
+export function* iterateGroupedFilmsForExport(): IterableIterator<FilmWithLecteurs> {
+  const filmIter = db
+    .prepare(
+      `SELECT * FROM films
+       ORDER BY media_type ASC, titre_serie COLLATE NOCASE ASC, saison ASC, episode ASC, id ASC`
+    )
+    .iterate() as IterableIterator<FilmRecord>;
+
+  const lecteursStmt = db.prepare('SELECT * FROM lecteurs WHERE film_id = ?');
+  for (const film of filmIter) {
+    const lecteurs = lecteursStmt.all(film.id) as unknown as LecteurRecord[];
+    yield {
+      ...film,
+      lecteurs: sortLecteursDeterministic(lecteurs),
+    };
+  }
+}
+
 export function iterateSitemapForExport(): IterableIterator<Record<string, unknown>> {
   return db
-    .prepare('SELECT url, lastmod, discovered_at FROM sitemap_entries ORDER BY url ASC')
+    .prepare('SELECT url, lastmod, discovered_at, last_scanned_at, scan_status FROM sitemap_entries ORDER BY url ASC')
     .iterate() as IterableIterator<Record<string, unknown>>;
 }
 

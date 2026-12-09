@@ -164,26 +164,47 @@ export function normalizeMediaMetadata(
   cle_tri: string;
   tmdb_id: string | null;
 } {
-  const combined = `${urlSource} ${rawTitle} ${contextText}`.toLowerCase();
+  let urlPathname = urlSource;
+  try {
+    urlPathname = new URL(urlSource).pathname;
+  } catch {
+    urlPathname = urlSource;
+  }
+
+  const combined = `${urlPathname} ${rawTitle} ${contextText}`.toLowerCase();
 
   // Detect episode & season from URL or title
   let saison = 0;
   let episode = 0;
 
   const sxeMatch =
-    `${rawTitle} ${urlSource}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
-    `${rawTitle} ${urlSource}`.match(/(\d{1,2})x(\d{1,4})/i);
+    `${rawTitle} ${urlPathname}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
+    `${rawTitle} ${urlPathname}`.match(/(\d{1,2})x(\d{1,4})/i);
 
   if (sxeMatch) {
     saison = parseInt(sxeMatch[1], 10);
     episode = parseInt(sxeMatch[2], 10);
   } else {
-    const seasonOnly = `${rawTitle} ${urlSource}`.match(/s(?:aison|eason)[\s._/-]*(\d{1,2})/i);
-    const epOnly = `${rawTitle} ${urlSource}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})/i);
+    const seasonOnly = `${rawTitle} ${urlPathname}`.match(/\bs(?:aison|eason)?[\s._/-]*(\d{1,2})\b/i);
+    const epOnly = `${rawTitle} ${urlPathname}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
     if (seasonOnly) saison = parseInt(seasonOnly[1], 10);
     if (epOnly) {
       episode = parseInt(epOnly[1], 10);
       if (saison === 0) saison = 1;
+    } else {
+      // French streaming anime/episode convention: "... - 01 VOSTFR", "...-01-vostfr/", "...-125-vf"
+      const trailingEp =
+        rawTitle.match(/[-–:\s]+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\b/i) ||
+        urlPathname.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:\/|$)/i) ||
+        rawTitle.match(/[-–:]\s*(\d{1,4})\s*$/);
+      if (trailingEp) {
+        const num = parseInt(trailingEp[1], 10);
+        // Guard against treating a release year (1920..2035) as an episode number
+        if (num > 0 && !(num >= 1920 && num <= 2035)) {
+          episode = num;
+          if (saison === 0) saison = 1;
+        }
+      }
     }
   }
 
@@ -191,13 +212,13 @@ export function normalizeMediaMetadata(
   let media_type: MediaType = 'film';
   if (
     /\b(anime|animes|animé|animés|vostfr|shonen|seinen|isekai|ona|ova)\b/i.test(combined) ||
-    /\/animes?\//i.test(urlSource)
+    /\/animes?\//i.test(urlPathname)
   ) {
     media_type = 'anime';
   } else if (
     saison > 0 ||
     episode > 0 ||
-    /\/series?\//i.test(urlSource) ||
+    /\/series?\//i.test(urlPathname) ||
     /\b(série|serie|saison|season|episode)\b/i.test(combined)
   ) {
     media_type = 'serie';
@@ -211,27 +232,29 @@ export function normalizeMediaMetadata(
   const tmdbMatch = `${contextText}`.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)|tmdb[_-]?id["':=\s]+(\d+)/i);
   const tmdb_id = tmdbMatch ? (tmdbMatch[1] || tmdbMatch[2]) : null;
 
-  // Clean title
+  // Clean title (preserve episode number & language clarity, remove site suffixes like "| Voiranime")
   let cleanTitle = rawTitle
     .replace(/\s*\|\s*[^|]+$/, '')
-    .replace(/\s*-\s*(?:streaming|regarder|voir|gratuit|vf|vostfr|hd).*$/i, '')
+    .replace(/\s*-\s*(?:streaming|regarder|voir|gratuit|hd)\b.*$/i, '')
+    .replace(/\s*-\s*\d{1,4}\s*$/i, (full, offset, str) => {
+      // Strip duplicate trailing "- 01" when "01 VOSTFR" is already in the title (e.g., "Title - 01 VOSTFR - 01")
+      return /\d+\s*(?:vostfr|vf|vosta|multi)/i.test(str.slice(0, offset)) ? '' : full;
+    })
     .replace(/\s+/g, ' ')
     .trim();
 
   if (!cleanTitle) {
-    try {
-      const u = new URL(urlSource);
-      const lastSeg = u.pathname.split('/').filter(Boolean).pop() || 'media';
-      cleanTitle = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
-    } catch {
-      cleanTitle = 'Média sans titre';
-    }
+    const lastSeg = urlPathname.split('/').filter(Boolean).pop() || 'media';
+    cleanTitle = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
-  // Series base title (remove episode/season suffixes)
+  // Series base title (remove episode/season/lang suffixes so all episodes group under one clean titre_serie)
   let titre_serie = cleanTitle
     .replace(/\s*[-–:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
     .replace(/\s*[-–:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
+    .replace(/\s*[-–:]\s*\d{1,4}\s*(?:vostfr|vf|vosta|multi|vo)?\s*$/i, '')
+    .replace(/\s*[-–:]?\s*s(?:aison|eason)\s*\d{1,2}\s*$/i, '')
+    .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
     .replace(/\s*\(\d{4}\)\s*$/, '')
     .trim();
 

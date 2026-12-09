@@ -169,6 +169,12 @@ export interface ExtractedPlayerCandidate {
   url_iframe: string;
 }
 
+export interface HostSelectOption {
+  paramName: string;
+  value: string;
+  label: string;
+}
+
 export interface ExtractedMediaResult {
   media_type: MediaType;
   titre: string;
@@ -183,4 +189,5 @@ export interface ExtractedMediaResult {
   url_source: string;
   lecteurs: ExtractedPlayerCandidate[];
   resolveEndpoints: string[];
+  hostOptions?: HostSelectOption[];
 }

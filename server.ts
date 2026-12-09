@@ -11,6 +11,7 @@ import {
   initSchema,
   insertSitemapEntriesBatch,
   iterateFlatLinksForExport,
+  iterateGroupedFilmsForExport,
   iterateSitemapForExport,
   markAllNotificationsRead,
   queryCatalogue,
@@ -313,7 +314,23 @@ function escapeCsvCell(val: unknown): string {
 }
 
 app.get('/api/catalog/export', (req, res) => {
-  const format = req.query.format === 'csv' ? 'csv' : 'json';
+  const format = req.query.format === 'csv' ? 'csv' : req.query.format === 'grouped' ? 'grouped' : 'json';
+
+  if (format === 'grouped') {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="mediaindex-catalogue-groupe.json"');
+    res.write('[\n');
+    let first = true;
+    for (const film of iterateGroupedFilmsForExport()) {
+      if (!first) res.write(',\n');
+      first = false;
+      res.write(JSON.stringify(film));
+    }
+    res.write('\n]\n');
+    res.end();
+    return;
+  }
+
   const iterator = iterateFlatLinksForExport();
 
   if (format === 'csv') {
@@ -328,6 +345,8 @@ app.get('/api/catalog/export', (req, res) => {
       'episode',
       'code_episode',
       'annee',
+      'slug',
+      'tmdb_id',
       'url_source',
       'lecteur_id',
       'nom_serveur',

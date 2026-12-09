@@ -13,6 +13,7 @@ import {
   filterSitemapEntries,
   parseHlsResolution,
   parseSitemapXml,
+  prioritizeAndFilterSubSitemaps,
   probeEmbedAvailability,
 } from './extractor.ts';
 import { clampAutopilotSettings, detectSystemRamMb, resolvePowerProfile } from './power.ts';
@@ -223,4 +224,104 @@ test('parseSitemapXml decodes XML entities/CDATA and filterSitemapEntries scales
 
   assert.equal(filtered.length, 20000);
   assert.ok(elapsedMs < 1500, `Expected O(N) filter under 1500ms, got ${elapsedMs}ms`);
+});
+
+test('prioritizeAndFilterSubSitemaps drops showcase & taxonomy sitemaps when chapter sitemaps exist', () => {
+  const subs = [
+    'https://source1.test/category-sitemap.xml',
+    'https://source1.test/wp-manga-sitemap1.xml',
+    'https://source1.test/wp-manga-sitemap2.xml',
+    'https://source1.test/wp-manga-chapters-sitemap1.xml',
+    'https://source1.test/wp-manga-chapters-sitemap2.xml',
+    'https://source1.test/author-sitemap.xml',
+  ];
+  const filtered = prioritizeAndFilterSubSitemaps(subs);
+  assert.deepEqual(filtered, [
+    'https://source1.test/wp-manga-chapters-sitemap1.xml',
+    'https://source1.test/wp-manga-chapters-sitemap2.xml',
+  ]);
+});
+
+test('extractPlayersFromHtml ignores YouTube trailers and extracts multi-host select/script/base64 players', () => {
+  const showcaseHtml = `<!doctype html><html><head><title>DARK MACHINE: The Animation</title></head><body>
+    <div class="trailer"><iframe src="https://www.youtube.com/embed/P8FfvDLyMrY?enablejsapi=1"></iframe></div>
+  </body></html>`;
+  const showcase = extractPlayersFromHtml(showcaseHtml, 'https://source1.test/anime/dark-machine-the-animation/');
+  assert.equal(showcase.lecteurs.length, 0);
+
+  const b64Voe = Buffer.from('<iframe src="https://embed5-voe.test/e/oksmizzwnmr3"></iframe>').toString('base64');
+  const episodeHtml = `<!doctype html><html><head><title>DARK MACHINE The Animation - 01 VOSTFR</title></head><body>
+    <select class="selectpicker host-select" name="host">
+      <option selected value="LECTEUR myTV">LECTEUR myTV</option>
+      <option value="LECTEUR MOON" data-url="https://host4.test/e/p51mvuse5rw8">LECTEUR MOON</option>
+      <option value="LECTEUR VOE">LECTEUR VOE</option>
+      <option value="https://source1.test/anime/dark-machine-the-animation/dark-machine-the-animation-01-vostfr/?host=LECTEUR+Stape">LECTEUR Stape</option>
+    </select>
+    <div class="reading-content">
+      <iframe src="https://embed2-voe.test/embed-1oika08pkmwq.html"></iframe>
+    </div>
+    <script>
+      var hostsMap = {
+        "LECTEUR VOE": atob("${b64Voe}"),
+        "LECTEUR ALT": "https:\\/\\/mirror.example.net\\/e\\/abc123"
+      };
+    </script>
+  </body></html>`;
+
+  const ep = extractPlayersFromHtml(
+    episodeHtml,
+    'https://source1.test/anime/dark-machine-the-animation/dark-machine-the-animation-01-vostfr/'
+  );
+  const urls = ep.lecteurs.map((l) => l.url_iframe);
+  assert.equal(urls.includes('https://embed2-voe.test/embed-1oika08pkmwq.html'), true);
+  assert.equal(urls.includes('https://host4.test/e/p51mvuse5rw8'), true);
+  assert.equal(urls.includes('https://embed5-voe.test/e/oksmizzwnmr3'), true);
+  assert.equal(urls.includes('https://mirror.example.net/e/abc123'), true);
+  assert.equal(
+    (ep.hostOptions || []).some((o) => o.paramName === '__url__' && o.value.includes('LECTEUR+Stape')),
+    true
+  );
+});
+
+test('filterSitemapEntries preserves episodes whose slug starts with about/page/tag and normalizes French anime episodes cleanly', () => {
+  const entries = [
+    { url: 'https://source1.test/anime/about-the-movement/about-the-movement-01-vostfr/', lastmod: null },
+    { url: 'https://source1.test/anime/page-zero/episode-02/', lastmod: null },
+    { url: 'https://source1.test/about/', lastmod: null },
+    { url: 'https://source1.test/category/shonen/', lastmod: null },
+  ];
+  const filtered = filterSitemapEntries(entries).map((e) => e.url);
+  assert.equal(filtered.includes('https://source1.test/anime/about-the-movement/about-the-movement-01-vostfr/'), true);
+  assert.equal(filtered.includes('https://source1.test/anime/page-zero/episode-02/'), true);
+  assert.equal(filtered.includes('https://source1.test/about/'), false);
+  assert.equal(filtered.includes('https://source1.test/category/shonen/'), false);
+
+  const animeEp = normalizeMediaMetadata(
+    'https://source1.test/anime/dark-machine-the-animation/dark-machine-the-animation-01-vostfr/',
+    'DARK MACHINE The Animation - 01 VOSTFR - 01',
+    ''
+  );
+  assert.equal(animeEp.media_type, 'anime');
+  assert.equal(animeEp.titre_serie, 'DARK MACHINE The Animation');
+  assert.equal(animeEp.saison, 1);
+  assert.equal(animeEp.episode, 1);
+  assert.equal(animeEp.code_episode, 'S01E01');
+
+  const highEp = normalizeMediaMetadata(
+    'https://source1.test/anime/one-piece/one-piece-1122-vostfr/',
+    'One Piece - 1122 VOSTFR',
+    ''
+  );
+  assert.equal(highEp.titre_serie, 'One Piece');
+  assert.equal(highEp.episode, 1122);
+  assert.equal(highEp.code_episode, 'S01E1122');
+
+  const movieWithYear = normalizeMediaMetadata(
+    'https://source1.test/films/dune-2024',
+    'Dune - 2024',
+    ''
+  );
+  assert.equal(movieWithYear.media_type, 'film');
+  assert.equal(movieWithYear.episode, 0);
+  assert.equal(movieWithYear.annee, 2024);
 });
