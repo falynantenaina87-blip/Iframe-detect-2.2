@@ -11,6 +11,8 @@ import {
   addNotification,
   db,
   getAutopilotConfig,
+  getLocalCounts,
+  getSitemapMetaAll,
   getUrlsForExtraction,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
@@ -1032,13 +1034,30 @@ class RobotManager {
     const nowIso = new Date().toISOString();
     saveAutopilotConfig({ last_run_at: nowIso, last_status: 'En cours' });
 
+    let hadErrorOrInterrupt = false;
     try {
       if ((process.env.SOURCE_BASE_URL || '').trim()) {
-        await this.runSitemapDiscovery();
+        const meta = getSitemapMetaAll();
+        const counts = getLocalCounts();
+        const lastDiscMs = meta.last_discovery_at ? Date.parse(meta.last_discovery_at) : 0;
+        const ageMs = lastDiscMs ? Date.now() - lastDiscMs : Infinity;
+        // Only re-crawl full sitemaps if none exist yet or last discovery was > 1 hour ago
+        if (counts.sitemap_entries === 0 || ageMs >= 3_600_000) {
+          await this.runSitemapDiscovery();
+        } else {
+          const minsAgo = Math.max(0, Math.round(ageMs / 60_000));
+          this.log('info', 'autopilot', `Sitemap déjà découvert il y a ${minsAgo} min (${counts.sitemap_entries} URLs) — passage direct à l’extraction.`);
+        }
       }
       const preflight = await this.runPreflightDiagnostic();
       if (!preflight.ok) {
-        saveAutopilotConfig({ last_status: `Interrompu : ${preflight.issue}` });
+        hadErrorOrInterrupt = true;
+        const cfg = getAutopilotConfig();
+        const cooldownMs = Math.max(60_000, Math.round(cfg.interval_seconds * 1000));
+        saveAutopilotConfig({
+          last_status: `Interrompu : ${preflight.issue}`,
+          next_run_at: new Date(Date.now() + cooldownMs).toISOString(),
+        });
         return;
       }
 
@@ -1051,9 +1070,24 @@ class RobotManager {
       saveAutopilotConfig({ last_status: 'Cycle réussi', next_run_at: nextRun });
       this.log('success', 'autopilot', `Cycle Autopilote terminé avec succès (prochain dans ${cfg.interval_seconds}s).`);
     } catch (err) {
+      hadErrorOrInterrupt = true;
       const msg = err instanceof Error ? err.message : 'Erreur inconnue';
-      saveAutopilotConfig({ last_status: `Erreur : ${msg}` });
+      const cfg = getAutopilotConfig();
+      const cooldownMs = Math.max(60_000, Math.round(cfg.interval_seconds * 1000));
+      saveAutopilotConfig({
+        last_status: `Erreur : ${msg}`,
+        next_run_at: new Date(Date.now() + cooldownMs).toISOString(),
+      });
       this.log('error', 'autopilot', `Échec cycle Autopilote : ${msg}`);
+    } finally {
+      if (!hadErrorOrInterrupt) {
+        const cfg = getAutopilotConfig();
+        if (!cfg.next_run_at || Date.parse(cfg.next_run_at) <= Date.now()) {
+          saveAutopilotConfig({
+            next_run_at: new Date(Date.now() + Math.max(100, Math.round(cfg.interval_seconds * 1000))).toISOString(),
+          });
+        }
+      }
     }
   }
 

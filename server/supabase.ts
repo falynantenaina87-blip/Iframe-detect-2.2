@@ -489,5 +489,11 @@ SELECT
   l.date_verification
 FROM public.films f
 JOIN public.lecteurs l ON l.film_id = f.id
-ORDER BY f.media_type ASC, f.titre_serie ASC, f.saison ASC, f.episode ASC, l.id ASC;`;
+ORDER BY f.media_type ASC, f.titre_serie ASC, f.saison ASC, f.episode ASC, l.id ASC;
+
+GRANT USAGE ON SCHEMA public TO postgres, anon, authenticated, service_role;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO postgres, service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO postgres, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO postgres, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO postgres, service_role;`;
 }
