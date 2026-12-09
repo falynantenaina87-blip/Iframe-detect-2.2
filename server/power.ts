@@ -150,11 +150,21 @@ export function resolvePowerProfile(
     maxConcurrency = Math.max(1, Math.min(100, envMaxRaw));
   }
 
+  // On Render containers, never exceed safe container RAM even if a higher plan preset is selected
+  let memoryGcThresholdMb = base.memoryGcThresholdMb;
+  let memoryCircuitBreakerMb = base.memoryCircuitBreakerMb;
+  if (isRenderEnv && systemRamMb > 0 && systemRamMb < base.ramLimitMb) {
+    memoryCircuitBreakerMb = Math.min(base.memoryCircuitBreakerMb, Math.max(360, Math.round(systemRamMb * 0.78)));
+    memoryGcThresholdMb = Math.min(base.memoryGcThresholdMb, Math.max(180, Math.round(systemRamMb * 0.45)));
+  }
+
   return {
     plan,
     effectivePlan,
     systemRamMb,
     ...base,
+    memoryGcThresholdMb,
+    memoryCircuitBreakerMb,
     maxConcurrency,
     recommendedConcurrency: Math.min(base.recommendedConcurrency, maxConcurrency),
   };

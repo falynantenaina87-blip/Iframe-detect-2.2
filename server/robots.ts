@@ -872,7 +872,12 @@ class RobotManager {
     return { remaining, skippedCount: alreadyUrls.length };
   }
 
-  public async runExtractor(options: { forceRescan?: boolean; concurrency?: number; delayMs?: number } = {}): Promise<{
+  public async runExtractor(options: {
+    forceRescan?: boolean;
+    retryErrors?: boolean;
+    concurrency?: number;
+    delayMs?: number;
+  } = {}): Promise<{
     processed: number;
     saved: number;
   }> {
@@ -886,41 +891,12 @@ class RobotManager {
     const concurrency = Math.max(1, Math.min(profile.maxConcurrency, options.concurrency ?? cfg.concurrency));
     const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
     const forceRescan = Boolean(options.forceRescan);
+    const retryErrors = Boolean(options.retryErrors);
     const batchSize = profile.supabaseBatchSize;
 
-    const filterBatch = async (): Promise<Array<{ url: string; lastmod: string | null }>> => {
-      for (let round = 0; round < 10; round++) {
-        const raw = getUrlsForExtraction(forceRescan, 2000);
-        if (raw.length === 0 || forceRescan) return raw;
-        const { remaining, skippedCount } = await this.filterOutRemoteExistingUrls(raw);
-        if (skippedCount > 0) {
-          this.log(
-            'info',
-            'extractor',
-            `${skippedCount} animé(s)/épisode(s) déjà présent(s) en base ignoré(s).`
-          );
-        }
-        if (remaining.length > 0) return remaining;
-      }
-      return [];
-    };
-
-    const initialTargets = await filterBatch();
-    if (initialTargets.length === 0) {
-      this.log('info', 'extractor', 'Aucune nouvelle URL à extraire : tous les éléments connus sont déjà à jour.');
-      return { processed: 0, saved: 0 };
-    }
-
-    const targets: Array<{ url: string; lastmod: string | null }> = [...initialTargets];
-    const seenTargetUrls = new Set(targets.map((t) => t.url));
-    const totalPendingAtStart = forceRescan ? targets.length : Math.max(targets.length, getPendingUrlsCount());
-
-    this.beginTask('extractor', totalPendingAtStart);
-    this.log(
-      'info',
-      'extractor',
-      `Extracteur lancé (${totalPendingAtStart} URL(s) en file) · ${concurrency} robot(s) · délai ${delayMs}ms (${profile.label})${forceRescan ? ' · forceRescan' : ''}.`
-    );
+    const estimatedPending = Math.max(1, getPendingUrlsCount());
+    const runStartedAt = new Date().toISOString();
+    this.beginTask('extractor', estimatedPending);
 
     let index = 0;
     let processed = 0;
@@ -931,8 +907,33 @@ class RobotManager {
     let memoryAborted = false;
     let consecutiveTimeouts = 0;
     let throttleHintShown = false;
+    const targets: Array<{ url: string; lastmod: string | null }> = [];
+    const seenTargetUrls = new Set<string>();
     const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
     const syncLecteursBuffer: LecteurRecord[] = [];
+
+    const filterBatch = async (): Promise<Array<{ url: string; lastmod: string | null }>> => {
+      while (!this.stopRequested) {
+        if (await this.waitIfPaused()) return [];
+        const raw = getUrlsForExtraction(forceRescan, 500, {
+          retryErrorsBeforeIso: retryErrors ? runStartedAt : undefined,
+        }).filter((t) => !seenTargetUrls.has(t.url));
+        if (raw.length === 0 || forceRescan) return raw;
+        const { remaining, skippedCount } = await this.filterOutRemoteExistingUrls(raw);
+        if (skippedCount > 0) {
+          skippedExisting += skippedCount;
+          this.log(
+            'info',
+            'extractor',
+            `${skippedCount} animé(s)/épisode(s) déjà présent(s) en base ignoré(s).`
+          );
+        }
+        if (remaining.length > 0) return remaining;
+        // Mark seen if somehow unskipped duplicates appeared, and yield
+        await new Promise((r) => setImmediate(r));
+      }
+      return [];
+    };
 
     const flushSupabaseBatch = async () => {
       if (!getSupabaseConfig().configured) {
@@ -1045,13 +1046,31 @@ class RobotManager {
     };
 
     try {
+      const initialTargets = await filterBatch();
+      if (initialTargets.length === 0) {
+        this.log('info', 'extractor', 'Aucune nouvelle URL à extraire : tous les éléments connus sont déjà à jour.');
+        return { processed: 0, saved: 0 };
+      }
+
+      for (const t of initialTargets) {
+        seenTargetUrls.add(t.url);
+        targets.push(t);
+      }
+
+      const totalPendingAtStart = forceRescan ? targets.length : Math.max(targets.length, getPendingUrlsCount());
+      this.updateProgress(0, totalPendingAtStart, 0, targets[0]?.url ?? null);
+      this.log(
+        'info',
+        'extractor',
+        `Extracteur lancé (${totalPendingAtStart} URL(s) en file) · ${concurrency} robot(s) · délai ${delayMs}ms (${profile.label})${forceRescan ? ' · forceRescan' : ''}.`
+      );
+
       while (!this.stopRequested && !memoryAborted) {
         await Promise.all(Array.from({ length: concurrency }, () => worker()));
         if (this.stopRequested || memoryAborted || forceRescan) break;
 
         // Fetch next pending chunk from SQLite if more URLs remain
-        const nextBatchRaw = await filterBatch();
-        const nextBatch = nextBatchRaw.filter((t) => !seenTargetUrls.has(t.url));
+        const nextBatch = await filterBatch();
         if (nextBatch.length === 0) break;
         const resumeIdx = targets.length;
         for (const t of nextBatch) {

@@ -192,10 +192,11 @@ app.post('/api/robots/extractor/start', (req, res) => {
     return;
   }
   const forceRescan = Boolean(req.body?.forceRescan);
+  const retryErrors = req.body?.retryErrors !== undefined ? Boolean(req.body.retryErrors) : true;
   const concurrency = req.body?.concurrency !== undefined ? Number(req.body.concurrency) : undefined;
   const delayMs = req.body?.delayMs !== undefined ? Number(req.body.delayMs) : undefined;
 
-  void robotManager.runExtractor({ forceRescan, concurrency, delayMs }).catch((err) => {
+  void robotManager.runExtractor({ forceRescan, retryErrors, concurrency, delayMs }).catch((err) => {
     robotManager.log('error', 'extractor', err instanceof Error ? err.message : 'Erreur extraction');
   });
   res.json({ started: true });

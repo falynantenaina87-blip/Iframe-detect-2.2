@@ -240,7 +240,7 @@ export function getPendingUrlsCount(): number {
         )
         AND (
           s.last_scanned_at IS NULL
-          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
+          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-5 minutes'))
         )
     `
     )
@@ -657,10 +657,14 @@ export function markSitemapEntryScanned(
   ).run(new Date().toISOString(), scanStatus, url);
 }
 
-export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<{ url: string; lastmod: string | null }> {
+export function getUrlsForExtraction(
+  forceRescan: boolean,
+  limit = 500,
+  opts: { retryErrorsBeforeIso?: string } = {}
+): Array<{ url: string; lastmod: string | null }> {
   const priorityExpr = `
     CASE
-      WHEN s.url GLOB '*://*/*/*/*' THEN 0
+      WHEN length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5 THEN 0
       WHEN lower(s.url) LIKE '%episode%'
         OR lower(s.url) LIKE '%chapitre%'
         OR lower(s.url) LIKE '%vostfr%'
@@ -677,29 +681,51 @@ export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<
       )
       .all(limit) as Array<{ url: string; lastmod: string | null }>;
   }
-  return db
-    .prepare(
-      `
-      SELECT s.url, s.lastmod
-      FROM sitemap_entries s
-      LEFT JOIN films f ON f.url_source = s.url
-      WHERE f.id IS NULL
-        AND NOT EXISTS (
-          SELECT 1 FROM films f2
-          WHERE f2.url_source IN (rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
-        )
-        AND (
-          s.last_scanned_at IS NULL
-          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
-        )
-      ORDER BY
-        CASE WHEN s.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
-        ${priorityExpr},
-        s.discovered_at ASC
-      LIMIT ?
+  const hasRetryTs = Boolean(opts.retryErrorsBeforeIso);
+  const errorCondition = hasRetryTs
+    ? `(s.scan_status = 'error' AND (s.last_scanned_at IS NULL OR s.last_scanned_at < ?))`
+    : `(s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-5 minutes'))`;
+  const emptyEpisodeCondition = hasRetryTs
+    ? `(s.scan_status = 'empty' AND (
+         length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5
+         OR lower(s.url) LIKE '%episode%'
+         OR lower(s.url) LIKE '%vostfr%'
+         OR lower(s.url) LIKE '%-vf%'
+       ) AND s.last_scanned_at < datetime('now', '-30 minutes'))`
+    : '0';
+
+  const stmt = db.prepare(
     `
-    )
-    .all(limit) as Array<{ url: string; lastmod: string | null }>;
+    SELECT s.url, s.lastmod
+    FROM sitemap_entries s
+    LEFT JOIN films f ON f.url_source = s.url
+    WHERE f.id IS NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM films f2
+        WHERE f2.url_source IN (rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+      )
+      AND (
+        s.last_scanned_at IS NULL
+        OR ${errorCondition}
+        OR ${emptyEpisodeCondition}
+      )
+    ORDER BY
+      CASE
+        WHEN s.last_scanned_at IS NULL THEN 0
+        WHEN s.scan_status = 'error' THEN 1
+        ELSE 2
+      END ASC,
+      ${priorityExpr},
+      s.discovered_at ASC
+    LIMIT ?
+  `
+  );
+
+  return (
+    hasRetryTs
+      ? stmt.all(opts.retryErrorsBeforeIso!, limit)
+      : stmt.all(limit)
+  ) as Array<{ url: string; lastmod: string | null }>;
 }
 
 // --- Catalogue Queries (100 / page server-side) ---

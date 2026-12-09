@@ -237,39 +237,7 @@ export async function hydrateFromSupabase(callbacks: {
     if (batchLen < PAGE_SIZE) break;
   }
 
-  // 2. Hydrate lecteurs via keyset cursor id=gt.X
-  let lastLecteurId = 0;
-  while (!aborted) {
-    if (maybeRunGcAndCheckCircuitBreaker(callbacks.onLog, gcMb, breakerMb)) {
-      aborted = true;
-      break;
-    }
-    const endpoint = `${cfg.url}/rest/v1/lecteurs?select=*&id=gt.${lastLecteurId}&order=id.asc&limit=${PAGE_SIZE}`;
-    const res = await fetch(endpoint, {
-      headers: getHeaders(cfg.key),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) throw new Error(`Hydratation lecteurs HTTP ${res.status}`);
-    let rows = (await res.json()) as LecteurRecord[];
-    if (!Array.isArray(rows) || rows.length === 0) break;
-
-    lastLecteurId = Number(rows[rows.length - 1].id);
-    insertHydratedLecteursBatch(rows);
-    lecteursLoaded += rows.length;
-    const batchLen = rows.length;
-    rows.length = 0;
-
-    callbacks.onProgress({
-      films: filmsLoaded,
-      lecteurs: lecteursLoaded,
-      sitemap: sitemapLoaded,
-      message: `Restauration lecteurs (${lecteursLoaded})…`,
-    });
-    await yieldEventLoop();
-    if (batchLen < PAGE_SIZE) break;
-  }
-
-  // 3. Hydrate sitemap_entries via keyset cursor url=gt.X
+  // 2. Hydrate sitemap_entries BEFORE lecteurs so sitemap queue is always restored even on 512MB plans
   let lastSitemapUrl: string | null = null;
   while (!aborted) {
     if (maybeRunGcAndCheckCircuitBreaker(callbacks.onLog, gcMb, breakerMb)) {
@@ -303,6 +271,39 @@ export async function hydrateFromSupabase(callbacks: {
   }
 
   markExistingFilmsAsScanned();
+
+  // 3. Hydrate lecteurs via keyset cursor id=gt.X
+  let lastLecteurId = 0;
+  while (!aborted) {
+    if (maybeRunGcAndCheckCircuitBreaker(callbacks.onLog, gcMb, breakerMb)) {
+      aborted = true;
+      break;
+    }
+    const endpoint = `${cfg.url}/rest/v1/lecteurs?select=*&id=gt.${lastLecteurId}&order=id.asc&limit=${PAGE_SIZE}`;
+    const res = await fetch(endpoint, {
+      headers: getHeaders(cfg.key),
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`Hydratation lecteurs HTTP ${res.status}`);
+    let rows = (await res.json()) as LecteurRecord[];
+    if (!Array.isArray(rows) || rows.length === 0) break;
+
+    lastLecteurId = Number(rows[rows.length - 1].id);
+    insertHydratedLecteursBatch(rows);
+    lecteursLoaded += rows.length;
+    const batchLen = rows.length;
+    rows.length = 0;
+
+    callbacks.onProgress({
+      films: filmsLoaded,
+      lecteurs: lecteursLoaded,
+      sitemap: sitemapLoaded,
+      message: `Restauration lecteurs (${lecteursLoaded})…`,
+    });
+    await yieldEventLoop();
+    if (batchLen < PAGE_SIZE) break;
+  }
+
   walCheckpointTruncate();
   invalidateStatsCache();
   return {
@@ -323,14 +324,14 @@ export async function fetchExistingFilmUrlsInSupabase(urls: string[]): Promise<S
   const cfg = getSupabaseConfig();
   if (!cfg.configured || urls.length === 0) return existingInputUrls;
 
-  // Map every normalized variant back to the candidate input URL(s)
+  // Map every normalized variant (deduplicated) back to the candidate input URL(s)
   const variantToInputs = new Map<string, string[]>();
   const uniqueVariants: string[] = [];
   for (const raw of urls) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
     const noSlash = trimmed.replace(/\/+$/, '');
-    const variants = [trimmed, noSlash, `${noSlash}/`];
+    const variants = Array.from(new Set([trimmed, noSlash, `${noSlash}/`]));
     for (const v of variants) {
       const list = variantToInputs.get(v);
       if (list) {
@@ -342,32 +343,40 @@ export async function fetchExistingFilmUrlsInSupabase(urls: string[]): Promise<S
     }
   }
 
-  // Query 40 variants per request so URL length stays well below PostgREST limits
-  for (let i = 0; i < uniqueVariants.length; i += 40) {
-    const slice = uniqueVariants.slice(i, i + 40);
-    const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
-    try {
-      const endpoint = `${cfg.url}/rest/v1/films?select=url_source&url_source=in.(${encodeURIComponent(inList)})`;
-      const res = await fetch(endpoint, {
-        headers: getHeaders(cfg.key),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) continue;
-      const rows = (await res.json()) as Array<{ url_source?: string }>;
-      if (Array.isArray(rows)) {
-        for (const r of rows) {
-          if (!r?.url_source) continue;
-          const matchedInputs = variantToInputs.get(r.url_source) || [];
-          for (const inp of matchedInputs) {
-            existingInputUrls.add(inp);
-          }
-        }
-      }
-    } catch {
-      // Non-fatal: fall back to local SQLite check
-    }
+  const slices: string[][] = [];
+  for (let i = 0; i < uniqueVariants.length; i += 35) {
+    slices.push(uniqueVariants.slice(i, i + 35));
   }
 
+  let sliceIdx = 0;
+  const worker = async () => {
+    while (sliceIdx < slices.length) {
+      const slice = slices[sliceIdx++];
+      const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+      try {
+        const endpoint = `${cfg.url}/rest/v1/films?select=url_source&url_source=in.(${encodeURIComponent(inList)})`;
+        const res = await fetch(endpoint, {
+          headers: getHeaders(cfg.key),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!res.ok) continue;
+        const rows = (await res.json()) as Array<{ url_source?: string }>;
+        if (Array.isArray(rows)) {
+          for (const r of rows) {
+            if (!r?.url_source) continue;
+            const matchedInputs = variantToInputs.get(r.url_source) || [];
+            for (const inp of matchedInputs) {
+              existingInputUrls.add(inp);
+            }
+          }
+        }
+      } catch {
+        // Non-fatal: fall back to local SQLite check
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, Math.max(1, slices.length)) }, () => worker()));
   return existingInputUrls;
 }
 
