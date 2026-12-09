@@ -388,26 +388,48 @@ export async function pushFilmsAndLecteursToSupabase(
   if (!cfg.configured) return;
 
   if (films.length > 0) {
-    const res = await fetch(`${cfg.url}/rest/v1/films?on_conflict=url_source`, {
-      method: 'POST',
-      headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
-      body: JSON.stringify(films),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      throw new Error(`Supabase sync films HTTP ${res.status}`);
+    const filmMap = new Map<string, FilmRecord>();
+    for (const f of films) {
+      if (f?.url_source) {
+        filmMap.set(f.url_source.trim(), f);
+      }
+    }
+    const dedupedFilms = Array.from(filmMap.values());
+
+    if (dedupedFilms.length > 0) {
+      const res = await fetch(`${cfg.url}/rest/v1/films?on_conflict=url_source`, {
+        method: 'POST',
+        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+        body: JSON.stringify(dedupedFilms),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`Supabase sync films HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
+      }
     }
   }
 
   if (lecteurs.length > 0) {
-    const res = await fetch(`${cfg.url}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
-      method: 'POST',
-      headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
-      body: JSON.stringify(lecteurs),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) {
-      throw new Error(`Supabase sync lecteurs HTTP ${res.status}`);
+    const lecteurMap = new Map<string, LecteurRecord>();
+    for (const l of lecteurs) {
+      if (l?.film_id && l?.url_iframe) {
+        lecteurMap.set(`${l.film_id}::${l.url_iframe.trim()}`, l);
+      }
+    }
+    const dedupedLecteurs = Array.from(lecteurMap.values());
+
+    if (dedupedLecteurs.length > 0) {
+      const res = await fetch(`${cfg.url}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
+        method: 'POST',
+        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+        body: JSON.stringify(dedupedLecteurs),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`Supabase sync lecteurs HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
+      }
     }
   }
 }

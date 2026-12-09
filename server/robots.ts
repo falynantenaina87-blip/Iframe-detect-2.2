@@ -1028,6 +1028,7 @@ class RobotManager {
       return [];
     };
 
+    let flushPromise: Promise<void> = Promise.resolve();
     const flushSupabaseBatch = async () => {
       if (!getSupabaseConfig().configured) {
         syncFilmsBuffer.length = 0;
@@ -1035,14 +1036,18 @@ class RobotManager {
         return;
       }
       if (syncFilmsBuffer.length === 0 && syncLecteursBuffer.length === 0) return;
-      try {
-        await pushFilmsAndLecteursToSupabase(syncFilmsBuffer, syncLecteursBuffer);
-      } catch (err) {
-        this.log('warn', 'extractor', `Synchro lot Supabase échouée : ${err instanceof Error ? err.message : 'erreur'}`);
-      } finally {
-        syncFilmsBuffer.length = 0;
-        syncLecteursBuffer.length = 0;
-      }
+
+      const filmsToPush = syncFilmsBuffer.splice(0);
+      const lecteursToPush = syncLecteursBuffer.splice(0);
+
+      flushPromise = flushPromise.then(async () => {
+        try {
+          await pushFilmsAndLecteursToSupabase(filmsToPush, lecteursToPush);
+        } catch (err) {
+          this.log('warn', 'extractor', `Synchro lot Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
+        }
+      });
+      await flushPromise;
     };
 
     const worker = async () => {
