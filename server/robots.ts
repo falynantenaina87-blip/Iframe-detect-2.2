@@ -1,0 +1,913 @@
+import zlib from 'node:zlib';
+import type {
+  ActiveRobotName,
+  ExtractedMediaResult,
+  LecteurRecord,
+  LogEntry,
+  QualiteType,
+  RobotRuntimeStatus,
+} from './types.ts';
+import {
+  addNotification,
+  db,
+  getAutopilotConfig,
+  getUrlsForExtraction,
+  insertSitemapEntriesBatch,
+  invalidateStatsCache,
+  saveAutopilotConfig,
+  setSitemapMeta,
+  touchLecteurVerification,
+  updateLecteurQuality,
+  upsertFilmAndLecteurs,
+  walCheckpointTruncate,
+} from './db.ts';
+import {
+  detectQualityFromHtml,
+  extractPlayersFromHtml,
+  filterSitemapEntries,
+  parseHlsResolution,
+  parseSitemapXml,
+  probeEmbedAvailability,
+} from './extractor.ts';
+import {
+  deduplicatePlayers,
+  getQualityRank,
+  isDemoUrl,
+  normalizeLanguage,
+  normalizeProvider,
+  normalizeQuality,
+  normalizeServerName,
+  validateExternalUrl,
+} from './normalizer.ts';
+import {
+  fullSyncLocalToSupabase,
+  getRssMb,
+  getSupabaseConfig,
+  hydrateFromSupabase,
+  pushFilmsAndLecteursToSupabase,
+  pushSitemapBatchToSupabase,
+} from './supabase.ts';
+import { getDemoHtmlByUrl } from './demoFixtures.ts';
+import { resolvePowerProfile } from './power.ts';
+
+const MAX_LOG_LINES = 200;
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+class RobotManager {
+  private running = false;
+  private paused = false;
+  private stopRequested = false;
+  private activeRobot: ActiveRobotName = 'idle';
+
+  private hydrating = false;
+  private hydrationMessage: string | null = null;
+  private hydrationProgress = {
+    films: 0,
+    lecteurs: 0,
+    sitemap: 0,
+    abortedByMemoryLimit: false,
+  };
+
+  private progress = {
+    processed: 0,
+    total: 0,
+    speedPerMin: 0,
+    etaSeconds: null as number | null,
+    activeWorkers: 0,
+    currentItem: null as string | null,
+  };
+  private startedAtMs = 0;
+
+  private logs: LogEntry[] = [];
+  private logSeq = 1;
+  private autopilotTimer: NodeJS.Timeout | null = null;
+
+  public isHydrating(): boolean {
+    return this.hydrating;
+  }
+
+  public getHydrationMessage(): string | null {
+    return this.hydrationMessage;
+  }
+
+  public log(level: LogEntry['level'], robot: string, message: string): void {
+    const entry: LogEntry = {
+      id: this.logSeq++,
+      ts: new Date().toISOString(),
+      level,
+      robot,
+      message,
+    };
+    this.logs.push(entry);
+    if (this.logs.length > MAX_LOG_LINES) {
+      this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
+    }
+  }
+
+  public clearLogs(): void {
+    this.logs = [];
+  }
+
+  public getStatus(): RobotRuntimeStatus {
+    const isRenderEnv = Boolean(process.env.RENDER);
+    const cfg = getAutopilotConfig();
+    const powerProfile = resolvePowerProfile(cfg.power_plan);
+    return {
+      running: this.running,
+      paused: this.paused,
+      activeRobot: this.activeRobot,
+      hydrating: this.hydrating,
+      hydrationMessage: this.hydrationMessage,
+      hydrationProgress: { ...this.hydrationProgress },
+      progress: { ...this.progress },
+      memoryRssMb: getRssMb(),
+      isRenderEnv,
+      maxConcurrency: powerProfile.maxConcurrency,
+      configuredConcurrency: cfg.concurrency,
+      powerProfile,
+      logs: [...this.logs],
+    };
+  }
+
+  public pause(): void {
+    if (this.running && !this.paused) {
+      this.paused = true;
+      this.log('warn', this.activeRobot, 'Traitement mis en pause par l’opérateur.');
+    }
+  }
+
+  public resume(): void {
+    if (this.running && this.paused) {
+      this.paused = false;
+      this.log('info', this.activeRobot, 'Reprise du traitement.');
+    }
+  }
+
+  public stop(): void {
+    if (this.running) {
+      this.stopRequested = true;
+      this.paused = false;
+      this.log('warn', this.activeRobot, 'Arrêt demandé… attente de la fin des requêtes en cours.');
+    }
+  }
+
+  private async waitIfPaused(): Promise<boolean> {
+    while (this.paused && !this.stopRequested) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    return this.stopRequested;
+  }
+
+  private updateProgress(processed: number, total: number, activeWorkers: number, currentItem: string | null): void {
+    const elapsedMin = Math.max(0.01, (Date.now() - this.startedAtMs) / 60_000);
+    const speedPerMin = Math.round(processed / elapsedMin);
+    const remaining = Math.max(0, total - processed);
+    const etaSeconds = speedPerMin > 0 ? Math.round((remaining / speedPerMin) * 60) : null;
+    this.progress = {
+      processed,
+      total,
+      speedPerMin,
+      etaSeconds,
+      activeWorkers,
+      currentItem,
+    };
+  }
+
+  private beginTask(robot: ActiveRobotName, total: number): void {
+    this.running = true;
+    this.paused = false;
+    this.stopRequested = false;
+    this.activeRobot = robot;
+    this.startedAtMs = Date.now();
+    this.updateProgress(0, total, 0, null);
+  }
+
+  private endTask(): void {
+    this.running = false;
+    this.paused = false;
+    this.stopRequested = false;
+    this.activeRobot = 'idle';
+    this.progress.activeWorkers = 0;
+    this.progress.currentItem = null;
+    walCheckpointTruncate();
+    invalidateStatsCache();
+  }
+
+  private getSourceHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'User-Agent': USER_AGENT,
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
+    const cookie = (process.env.SOURCE_COOKIE || '').trim();
+    if (cookie) {
+      headers['Cookie'] = cookie;
+    }
+    return headers;
+  }
+
+  private async fetchTextWithTimeout(rawUrl: string, timeoutMs = 15000): Promise<{
+    status: number;
+    text: string;
+    finalUrl: string;
+  }> {
+    validateExternalUrl(rawUrl);
+    const res = await fetch(rawUrl, {
+      headers: this.getSourceHeaders(),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const text = await res.text();
+    return { status: res.status, text, finalUrl: res.url || rawUrl };
+  }
+
+  private async fetchBufferWithTimeout(rawUrl: string, timeoutMs = 20000): Promise<{
+    status: number;
+    buffer: Buffer;
+    contentType: string;
+  }> {
+    validateExternalUrl(rawUrl);
+    const res = await fetch(rawUrl, {
+      headers: this.getSourceHeaders(),
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const ab = await res.arrayBuffer();
+    return {
+      status: res.status,
+      buffer: Buffer.from(ab),
+      contentType: res.headers.get('content-type') || '',
+    };
+  }
+
+  private async sendWebhookAlert(title: string, message: string, hint: string | null): Promise<void> {
+    const webhookUrl = (process.env.ALERT_WEBHOOK_URL || '').trim();
+    if (!webhookUrl) return;
+    try {
+      validateExternalUrl(webhookUrl);
+      await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app: 'MediaIndex (I-fram-detec)',
+          title,
+          message,
+          action_hint: hint,
+          timestamp: new Date().toISOString(),
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+    } catch {
+      // Ignore webhook errors silently
+    }
+  }
+
+  private async notify(
+    level: 'info' | 'warn' | 'error',
+    title: string,
+    message: string,
+    hint: string | null = null
+  ): Promise<void> {
+    addNotification(level, title, message, hint);
+    if (level !== 'info') {
+      await this.sendWebhookAlert(title, message, hint);
+    }
+  }
+
+  // --- Startup Hydration (non-blocking background task) ---
+  public startInitialHydrationIfConfigured(): void {
+    const cfg = getSupabaseConfig();
+    if (!cfg.configured) {
+      this.log('info', 'system', 'Supabase non configuré : démarrage sur base locale SQLite.');
+      return;
+    }
+    if (process.env.SKIP_INITIAL_HYDRATION === 'true') {
+      this.log('info', 'system', 'SKIP_INITIAL_HYDRATION=true : démarrage instantané sans restauration Supabase.');
+      return;
+    }
+
+    this.hydrating = true;
+    this.hydrationMessage = 'Restauration initiale depuis Supabase en cours…';
+    this.log('info', 'sync', 'Restauration initiale Supabase démarrée en arrière-plan (pages de 500 lignes).');
+
+    const apCfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(apCfg.power_plan);
+
+    hydrateFromSupabase({
+      gcThresholdMb: profile.memoryGcThresholdMb,
+      circuitBreakerMb: profile.memoryCircuitBreakerMb,
+      onProgress: (p) => {
+        this.hydrationProgress = {
+          films: p.films,
+          lecteurs: p.lecteurs,
+          sitemap: p.sitemap,
+          abortedByMemoryLimit: false,
+        };
+        this.hydrationMessage = p.message;
+      },
+      onLog: (lvl, msg) => this.log(lvl, 'sync', msg),
+    })
+      .then((res) => {
+        this.hydrationProgress = res;
+        this.hydrating = false;
+        this.hydrationMessage = null;
+        if (res.abortedByMemoryLimit) {
+          this.log('warn', 'sync', `Hydratation interrompue par sécurité mémoire (${res.films} fiches, ${res.lecteurs} lecteurs).`);
+          void this.notify(
+            'warn',
+            'Hydratation partielle (mémoire)',
+            `Restauration arrêtée avant la limite de ${profile.memoryCircuitBreakerMb} Mo (${res.films} fiches chargées).`,
+            'Passez à un plan Render supérieur ou activez SKIP_INITIAL_HYDRATION=true.'
+          );
+        } else {
+          this.log(
+            'success',
+            'sync',
+            `Restauration Supabase terminée : ${res.films} fiches, ${res.lecteurs} lecteurs, ${res.sitemap} URLs.`
+          );
+        }
+      })
+      .catch((err) => {
+        this.hydrating = false;
+        this.hydrationMessage = null;
+        const msg = err instanceof Error ? err.message : 'Erreur hydratation';
+        this.log('error', 'sync', `Échec restauration Supabase : ${msg}`);
+      });
+  }
+
+  // --- Unit Test on 1 URL (supports demo:// or external HTTP/HTTPS) ---
+  public async extractSingleUrlPreview(rawUrl: string): Promise<{
+    result: ExtractedMediaResult;
+    httpStatus: number;
+    blockedReason: string | null;
+    saved: boolean;
+  }> {
+    let html = '';
+    let httpStatus = 200;
+    let finalUrl = rawUrl.trim();
+
+    if (isDemoUrl(finalUrl)) {
+      const demo = getDemoHtmlByUrl(finalUrl);
+      if (!demo) {
+        throw new Error('URL de démonstration inconnue. Utilisez demo://film-sample, demo://serie-sample ou demo://anime-sample.');
+      }
+      html = demo;
+    } else {
+      const fetched = await this.fetchTextWithTimeout(finalUrl, 15000);
+      httpStatus = fetched.status;
+      html = fetched.text;
+      finalUrl = fetched.finalUrl;
+    }
+
+    if (httpStatus === 403 || httpStatus === 429 || /cf-browser-verification|just a moment|attention required/i.test(html)) {
+      return {
+        result: extractPlayersFromHtml(html, finalUrl),
+        httpStatus,
+        blockedReason: `Accès bloqué (HTTP ${httpStatus} / protection anti-bot détectée).`,
+        saved: false,
+      };
+    }
+
+    const result = extractPlayersFromHtml(html, finalUrl);
+
+    // Resolve any JSON endpoints discovered in page scripts
+    for (const ep of result.resolveEndpoints.slice(0, 5)) {
+      try {
+        const res = await this.fetchTextWithTimeout(ep, 8000);
+        if (res.status === 200) {
+          const json = JSON.parse(res.text) as Record<string, unknown>;
+          const candidateUrl =
+            (json.url as string) || (json.embed as string) || (json.iframe as string) || (json.src as string);
+          if (candidateUrl && /^https?:\/\//i.test(candidateUrl)) {
+            const provider = normalizeProvider(candidateUrl);
+            result.lecteurs = deduplicatePlayers([
+              ...result.lecteurs,
+              {
+                nom_serveur: normalizeServerName((json.server as string) || undefined, provider, result.lecteurs.length),
+                fournisseur: provider,
+                langue: normalizeLanguage(String(json.lang || json.langue || '')),
+                qualite: normalizeQuality(String(json.quality || json.qualite || '')),
+                url_iframe: candidateUrl,
+              },
+            ]);
+          }
+        }
+      } catch {
+        // Ignore single endpoint resolve error
+      }
+    }
+
+    if (result.lecteurs.length > 0) {
+      upsertFilmAndLecteurs({
+        ...result,
+        lastmod: new Date().toISOString(),
+      });
+      this.log(
+        'success',
+        'test',
+        `Test unitaire ${result.titre} : ${result.lecteurs.length} lecteur(s) extrait(s).`
+      );
+      return { result, httpStatus, blockedReason: null, saved: true };
+    }
+
+    return {
+      result,
+      httpStatus,
+      blockedReason: 'Aucun lecteur iframe détecté sur cette page.',
+      saved: false,
+    };
+  }
+
+  // --- Robot 1: Sitemap Discovery ---
+  public async runSitemapDiscovery(baseUrlInput?: string): Promise<{ discovered: number }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+
+    const baseUrlRaw = (baseUrlInput || process.env.SOURCE_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (!baseUrlRaw) {
+      throw new Error('Veuillez renseigner une URL de base (ou SOURCE_BASE_URL).');
+    }
+    validateExternalUrl(baseUrlRaw);
+
+    this.beginTask('sitemap', 3);
+    this.log('info', 'sitemap', `Découverte Sitemap démarrée sur ${baseUrlRaw}`);
+
+    const candidates = [
+      `${baseUrlRaw}/sitemap_index.xml`,
+      `${baseUrlRaw}/sitemap.xml`,
+      `${baseUrlRaw}/wp-sitemap.xml`,
+      `${baseUrlRaw}/sitemap_index.xml.gz`,
+    ];
+
+    const visitedSitemaps = new Set<string>();
+    const queue: string[] = [];
+    const collected: Array<{ url: string; lastmod: string | null }> = [];
+
+    try {
+      for (const c of candidates) {
+        if (await this.waitIfPaused()) break;
+        try {
+          const { status, buffer } = await this.fetchBufferWithTimeout(c, 15000);
+          if (status === 200 && buffer.length > 30) {
+            queue.push(c);
+            this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
+            break;
+          }
+        } catch {
+          // Try next candidate
+        }
+      }
+
+      if (queue.length === 0) {
+        this.log('warn', 'sitemap', 'Aucun sitemap standard trouvé (/sitemap_index.xml, /sitemap.xml, /wp-sitemap.xml).');
+        return { discovered: 0 };
+      }
+
+      let processedSitemaps = 0;
+      while (queue.length > 0 && visitedSitemaps.size < 80) {
+        if (await this.waitIfPaused()) break;
+        const smUrl = queue.shift()!;
+        if (visitedSitemaps.has(smUrl)) continue;
+        visitedSitemaps.add(smUrl);
+
+        this.updateProgress(processedSitemaps, processedSitemaps + queue.length + 1, 1, smUrl);
+
+        try {
+          const { status, buffer } = await this.fetchBufferWithTimeout(smUrl, 20000);
+          if (status !== 200) continue;
+          let xmlText: string;
+          if (smUrl.endsWith('.gz') || (buffer[0] === 0x1f && buffer[1] === 0x8b)) {
+            xmlText = zlib.gunzipSync(buffer).toString('utf8');
+          } else {
+            xmlText = buffer.toString('utf8');
+          }
+          const parsed = parseSitemapXml(xmlText, smUrl);
+          for (const sub of parsed.subSitemaps) {
+            if (!visitedSitemaps.has(sub)) queue.push(sub);
+          }
+          collected.push(...parsed.entries);
+          processedSitemaps++;
+          this.log('info', 'sitemap', `${smUrl} → ${parsed.entries.length} URLs, ${parsed.subSitemaps.length} sous-sitemaps.`);
+        } catch (err) {
+          this.log('warn', 'sitemap', `Erreur lecture ${smUrl} : ${err instanceof Error ? err.message : 'inconnue'}`);
+        }
+      }
+
+      const filtered = filterSitemapEntries(collected);
+      const inserted = insertSitemapEntriesBatch(filtered);
+      setSitemapMeta('last_discovery_url', baseUrlRaw);
+      setSitemapMeta('last_discovery_at', new Date().toISOString());
+      setSitemapMeta('last_discovery_count', String(inserted));
+
+      if (getSupabaseConfig().configured && filtered.length > 0) {
+        await pushSitemapBatchToSupabase(filtered);
+      }
+
+      this.log('success', 'sitemap', `Découverte terminée : ${inserted} URLs indexables retenues (${collected.length} brutes).`);
+      return { discovered: inserted };
+    } finally {
+      this.endTask();
+    }
+  }
+
+  // --- Robot 2: Multi-Player Extractor ---
+  public async runExtractor(options: { forceRescan?: boolean; concurrency?: number; delayMs?: number } = {}): Promise<{
+    processed: number;
+    saved: number;
+  }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const concurrency = Math.max(1, Math.min(profile.maxConcurrency, options.concurrency ?? cfg.concurrency));
+    const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
+    const forceRescan = Boolean(options.forceRescan);
+    const batchSize = profile.supabaseBatchSize;
+
+    const targets = getUrlsForExtraction(forceRescan, 2000);
+    if (targets.length === 0) {
+      this.log('info', 'extractor', 'Aucune nouvelle URL à extraire dans sitemap_entries.');
+      return { processed: 0, saved: 0 };
+    }
+
+    this.beginTask('extractor', targets.length);
+    this.log(
+      'info',
+      'extractor',
+      `Extracteur lancé sur ${targets.length} URL(s) · ${concurrency} robot(s) · délai ${delayMs}ms (${profile.label})${forceRescan ? ' · forceRescan' : ''}.`
+    );
+
+    let index = 0;
+    let processed = 0;
+    let saved = 0;
+    let activeWorkers = 0;
+    const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
+    const syncLecteursBuffer: LecteurRecord[] = [];
+
+    const flushSupabaseBatch = async () => {
+      if (!getSupabaseConfig().configured) {
+        syncFilmsBuffer.length = 0;
+        syncLecteursBuffer.length = 0;
+        return;
+      }
+      if (syncFilmsBuffer.length === 0 && syncLecteursBuffer.length === 0) return;
+      try {
+        await pushFilmsAndLecteursToSupabase(syncFilmsBuffer, syncLecteursBuffer);
+      } catch (err) {
+        this.log('warn', 'extractor', `Synchro lot Supabase échouée : ${err instanceof Error ? err.message : 'erreur'}`);
+      } finally {
+        syncFilmsBuffer.length = 0;
+        syncLecteursBuffer.length = 0;
+      }
+    };
+
+    const worker = async () => {
+      while (true) {
+        if (await this.waitIfPaused()) break;
+        const myIdx = index++;
+        if (myIdx >= targets.length) break;
+
+        const target = targets[myIdx];
+        activeWorkers++;
+        this.updateProgress(processed, targets.length, activeWorkers, target.url);
+
+        try {
+          const preview = await this.extractSingleUrlPreview(target.url);
+          if (preview.saved) {
+            const upserted = upsertFilmAndLecteurs({
+              ...preview.result,
+              lastmod: target.lastmod,
+            });
+            saved++;
+            syncFilmsBuffer.push(upserted.film);
+            syncLecteursBuffer.push(...upserted.lecteurs);
+            if (syncFilmsBuffer.length >= batchSize) {
+              await flushSupabaseBatch();
+            }
+          } else if (preview.blockedReason) {
+            this.log('warn', 'extractor', `${target.url} → ${preview.blockedReason}`);
+          }
+        } catch (err) {
+          this.log('error', 'extractor', `Erreur sur ${target.url} : ${err instanceof Error ? err.message : 'inconnue'}`);
+        } finally {
+          activeWorkers--;
+          processed++;
+          this.updateProgress(processed, targets.length, activeWorkers, target.url);
+          if (delayMs > 0 && !this.stopRequested) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      await flushSupabaseBatch();
+      this.log('success', 'extractor', `Extraction terminée : ${processed} analysée(s), ${saved} fiche(s) sauvegardée(s).`);
+      return { processed, saved };
+    } finally {
+      this.endTask();
+    }
+  }
+
+  // --- Robot 3: Non-destructive Link Availability Check (keeps ALL links saved) ---
+  public async runHealthCheck(
+    limit = 300,
+    options: { concurrency?: number; delayMs?: number } = {}
+  ): Promise<{
+    checked: number;
+    warnings: number;
+    deferred: number;
+  }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+
+    const rows = db
+      .prepare('SELECT * FROM lecteurs ORDER BY date_verification ASC LIMIT ?')
+      .all(limit) as unknown as LecteurRecord[];
+
+    if (rows.length === 0) {
+      this.log('info', 'health', 'Aucun lecteur à contrôler.');
+      return { checked: 0, warnings: 0, deferred: 0 };
+    }
+
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const concurrency = Math.max(1, Math.min(profile.maxConcurrency, options.concurrency ?? cfg.concurrency));
+    const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
+    this.beginTask('health', rows.length);
+    this.log(
+      'info',
+      'health',
+      `Contrôle de disponibilité démarré sur ${rows.length} lecteur(s) · ${concurrency} robot(s) · délai ${delayMs}ms (aucune suppression).`
+    );
+
+    let index = 0;
+    let checked = 0;
+    let warnings = 0;
+    let deferred = 0;
+    let activeWorkers = 0;
+
+    const worker = async () => {
+      while (true) {
+        if (await this.waitIfPaused()) break;
+        const myIdx = index++;
+        if (myIdx >= rows.length) break;
+
+        const lecteur = rows[myIdx];
+        activeWorkers++;
+        this.updateProgress(checked, rows.length, activeWorkers, lecteur.url_iframe);
+
+        try {
+          validateExternalUrl(lecteur.url_iframe);
+          const res = await fetch(lecteur.url_iframe, {
+            method: 'GET',
+            headers: { 'User-Agent': USER_AGENT },
+            redirect: 'follow',
+            signal: AbortSignal.timeout(8000),
+          });
+          const bodySnippet = (await res.text()).slice(0, 12000);
+          const verdict = probeEmbedAvailability(res.status, bodySnippet);
+          touchLecteurVerification(lecteur.id);
+
+          if (verdict === 'warning') {
+            warnings++;
+            this.log('warn', 'health', `Réponse HTTP ${res.status} (lien conservé) : ${lecteur.url_iframe}`);
+          } else if (verdict === 'deferred') {
+            deferred++;
+            this.log('info', 'health', `Vérif différée (HTTP ${res.status}, lien conservé) : ${lecteur.fournisseur}`);
+          }
+        } catch {
+          touchLecteurVerification(lecteur.id);
+          deferred++;
+        } finally {
+          activeWorkers--;
+          checked++;
+          this.updateProgress(checked, rows.length, activeWorkers, lecteur.url_iframe);
+          if (delayMs > 0 && !this.stopRequested) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      this.log('success', 'health', `Contrôle terminé : ${checked} vérifié(s), ${warnings} alerte(s), ${deferred} différé(s) — tous les liens sont conservés.`);
+      return { checked, warnings, deferred };
+    } finally {
+      this.endTask();
+    }
+  }
+
+  // --- Robot 4: Video Quality Detector ---
+  public async runQualityCheck(
+    limit = 200,
+    options: { concurrency?: number; delayMs?: number } = {}
+  ): Promise<{ checked: number; updated: number }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+
+    const rows = db
+      .prepare(
+        `SELECT * FROM lecteurs
+         ORDER BY CASE WHEN qualite = 'Inconnue' THEN 0 ELSE 1 END, date_verification ASC
+         LIMIT ?`
+      )
+      .all(limit) as unknown as LecteurRecord[];
+
+    if (rows.length === 0) {
+      this.log('info', 'quality', 'Aucun lecteur actif à analyser.');
+      return { checked: 0, updated: 0 };
+    }
+
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const concurrency = Math.max(1, Math.min(profile.maxConcurrency, options.concurrency ?? cfg.concurrency));
+    const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
+    this.beginTask('quality', rows.length);
+    this.log(
+      'info',
+      'quality',
+      `Analyse qualité (embed + HLS .m3u8) sur ${rows.length} lecteur(s) · ${concurrency} robot(s) · délai ${delayMs}ms.`
+    );
+
+    let index = 0;
+    let checked = 0;
+    let updated = 0;
+    let activeWorkers = 0;
+
+    const worker = async () => {
+      while (true) {
+        if (await this.waitIfPaused()) break;
+        const myIdx = index++;
+        if (myIdx >= rows.length) break;
+
+        const lecteur = rows[myIdx];
+        activeWorkers++;
+        this.updateProgress(checked, rows.length, activeWorkers, lecteur.url_iframe);
+
+        try {
+          validateExternalUrl(lecteur.url_iframe);
+          const res = await fetch(lecteur.url_iframe, {
+            headers: { 'User-Agent': USER_AGENT },
+            signal: AbortSignal.timeout(9000),
+          });
+          if (res.ok) {
+            const html = (await res.text()).slice(0, 40000);
+            const { quality: htmlQuality, m3u8Urls } = detectQualityFromHtml(html);
+            let bestQuality: QualiteType = htmlQuality;
+
+            for (const m3u8Url of m3u8Urls.slice(0, 2)) {
+              try {
+                validateExternalUrl(m3u8Url);
+                const mRes = await fetch(m3u8Url, {
+                  headers: { 'User-Agent': USER_AGENT },
+                  signal: AbortSignal.timeout(6000),
+                });
+                if (mRes.ok) {
+                  const m3u8Text = await mRes.text();
+                  const hlsQ = parseHlsResolution(m3u8Text);
+                  if (getQualityRank(hlsQ) > getQualityRank(bestQuality)) {
+                    bestQuality = hlsQ;
+                  }
+                }
+              } catch {
+                // Ignore m3u8 fetch error
+              }
+            }
+
+            if (bestQuality !== 'Inconnue' && getQualityRank(bestQuality) > getQualityRank(lecteur.qualite)) {
+              updateLecteurQuality(lecteur.id, bestQuality);
+              updated++;
+              this.log('success', 'quality', `${lecteur.fournisseur} → ${bestQuality}`);
+            }
+          }
+        } catch {
+          // Skip unreachable embed silently
+        } finally {
+          activeWorkers--;
+          checked++;
+          this.updateProgress(checked, rows.length, activeWorkers, lecteur.url_iframe);
+          if (delayMs > 0 && !this.stopRequested) {
+            await new Promise((r) => setTimeout(r, delayMs));
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      this.log('success', 'quality', `Analyse qualité terminée : ${checked} sondé(s), ${updated} mis à jour.`);
+      return { checked, updated };
+    } finally {
+      this.endTask();
+    }
+  }
+
+  // --- Pre-flight Diagnostic + Autopilot 24/7 Cycle ---
+  public async runPreflightDiagnostic(): Promise<{ ok: boolean; issue: string | null }> {
+    const sampleUrls = db
+      .prepare('SELECT url FROM sitemap_entries ORDER BY discovered_at DESC LIMIT 3')
+      .all() as Array<{ url: string }>;
+
+    if (sampleUrls.length === 0) {
+      return { ok: true, issue: null };
+    }
+
+    let zeroPlayersCount = 0;
+    for (const s of sampleUrls) {
+      try {
+        const preview = await this.extractSingleUrlPreview(s.url);
+        if (preview.httpStatus === 403 || preview.httpStatus === 429 || preview.blockedReason?.includes('anti-bot')) {
+          const msg = `Pré-vol bloqué (HTTP ${preview.httpStatus}) sur ${s.url}`;
+          await this.notify(
+            'error',
+            'Blocage Cloudflare / 403 détecté',
+            msg,
+            'Renouvelez SOURCE_COOKIE dans les variables d’environnement Render.'
+          );
+          return { ok: false, issue: msg };
+        }
+        if (preview.result.lecteurs.length === 0) {
+          zeroPlayersCount++;
+        }
+      } catch (err) {
+        this.log('warn', 'autopilot', `Pré-vol échoué sur ${s.url} : ${err instanceof Error ? err.message : 'erreur'}`);
+      }
+    }
+
+    if (zeroPlayersCount === sampleUrls.length) {
+      const msg = `0 lecteur détecté sur ${sampleUrls.length} fiche(s) témoin(s).`;
+      await this.notify(
+        'warn',
+        'Extraction à 0 lecteur (pré-vol)',
+        msg,
+        'Vérifiez la structure HTML du site cible ou le cookie de session.'
+      );
+      return { ok: false, issue: msg };
+    }
+
+    return { ok: true, issue: null };
+  }
+
+  public async runAutopilotCycle(): Promise<void> {
+    if (this.running) {
+      this.log('warn', 'autopilot', 'Cycle ignoré : un autre robot est déjà actif.');
+      return;
+    }
+
+    this.log('info', 'autopilot', 'Démarrage du cycle Autopilote (Sitemap → Pré-vol → Extracteur → Santé → Qualité).');
+    const nowIso = new Date().toISOString();
+    saveAutopilotConfig({ last_run_at: nowIso, last_status: 'En cours' });
+
+    try {
+      if ((process.env.SOURCE_BASE_URL || '').trim()) {
+        await this.runSitemapDiscovery();
+      }
+      const preflight = await this.runPreflightDiagnostic();
+      if (!preflight.ok) {
+        saveAutopilotConfig({ last_status: `Interrompu : ${preflight.issue}` });
+        return;
+      }
+
+      await this.runExtractor({ forceRescan: false });
+      await this.runHealthCheck(150);
+      await this.runQualityCheck(100);
+
+      const cfg = getAutopilotConfig();
+      const nextRun = new Date(Date.now() + Math.round(cfg.interval_seconds * 1000)).toISOString();
+      saveAutopilotConfig({ last_status: 'Cycle réussi', next_run_at: nextRun });
+      this.log('success', 'autopilot', `Cycle Autopilote terminé avec succès (prochain dans ${cfg.interval_seconds}s).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erreur inconnue';
+      saveAutopilotConfig({ last_status: `Erreur : ${msg}` });
+      this.log('error', 'autopilot', `Échec cycle Autopilote : ${msg}`);
+    }
+  }
+
+  public async runFullSync(): Promise<{ filmsSynced: number; lecteursSynced: number; sitemapSynced: number }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+    this.beginTask('sync', 1);
+    try {
+      const res = await fullSyncLocalToSupabase((lvl, msg) => this.log(lvl, 'sync', msg));
+      this.updateProgress(1, 1, 1, null);
+      return res;
+    } finally {
+      this.endTask();
+    }
+  }
+
+  public startAutopilotScheduler(): void {
+    if (this.autopilotTimer) clearInterval(this.autopilotTimer);
+    this.autopilotTimer = setInterval(() => {
+      const cfg = getAutopilotConfig();
+      if (!cfg.enabled || this.running || this.hydrating) return;
+      const now = Date.now();
+      const nextDue = cfg.next_run_at ? Date.parse(cfg.next_run_at) : 0;
+      if (!cfg.next_run_at || now >= nextDue) {
+        void this.runAutopilotCycle();
+      }
+    }, 100);
+  }
+}
+
+export const robotManager = new RobotManager();

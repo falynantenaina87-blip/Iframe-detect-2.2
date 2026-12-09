@@ -1,0 +1,302 @@
+import type {
+  ExtractedPlayerCandidate,
+  LangueType,
+  MediaType,
+  QualiteType,
+} from './types.ts';
+
+const QUALITY_RANK: Record<QualiteType, number> = {
+  '4K': 7,
+  '1080p': 6,
+  '720p': 5,
+  'HD': 4,
+  '480p': 3,
+  'SD': 2,
+  '360p': 1,
+  'Inconnue': 0,
+};
+
+const LANG_RANK: Record<LangueType, number> = {
+  'VF': 5,
+  'MULTI': 4,
+  'VOSTFR': 3,
+  'VO': 2,
+  'Inconnue': 1,
+};
+
+const PRIVATE_HOST_PATTERNS = [
+  /^localhost$/i,
+  /^127\./,
+  /^0\.0\.0\.0$/,
+  /^::1$/,
+  /^10\./,
+  /^192\.168\./,
+  /^169\.254\./,
+  /^172\.(1[6-9]|2\d|3[0-1])\./,
+  /^fc00:/i,
+  /^fe80:/i,
+  /\.local$/i,
+  /\.internal$/i,
+];
+
+export function isDemoUrl(rawUrl: string): boolean {
+  return rawUrl.trim().startsWith('demo://');
+}
+
+/**
+ * Validates external HTTP/HTTPS URLs and blocks loopback, private, and link-local hosts (SSRF guard).
+ */
+export function validateExternalUrl(rawUrl: string): URL {
+  const trimmed = rawUrl.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`URL invalide : ${trimmed}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Protocole non autorisé : ${parsed.protocol}`);
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!hostname) {
+    throw new Error('Nom d’hôte manquant dans l’URL');
+  }
+  for (const pattern of PRIVATE_HOST_PATTERNS) {
+    if (pattern.test(hostname)) {
+      throw new Error(`Hôte privé ou local bloqué : ${hostname}`);
+    }
+  }
+  return parsed;
+}
+
+export function slugify(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 120);
+}
+
+export function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+export function normalizeLanguage(hint: string | null | undefined): LangueType {
+  const s = (hint || '').toLowerCase();
+  if (!s) return 'Inconnue';
+  if (/\bmulti\b|vf\/vostfr|vf\s*\+\s*vostfr/.test(s)) return 'MULTI';
+  if (/\bvostfr\b|vost-fr|sub-?fr|french\s*sub|\bvo\s*stfr\b/.test(s)) return 'VOSTFR';
+  if (/\bvf\b|\bfrench\b|\bfr\b|vff|vfq|truefrench/.test(s)) return 'VF';
+  if (/\bvo\b|\bvosta\b|\beng\b|\benglish\b|\boriginal\b/.test(s)) return 'VO';
+  return 'Inconnue';
+}
+
+export function normalizeQuality(hint: string | null | undefined): QualiteType {
+  const s = (hint || '').toLowerCase();
+  if (!s) return 'Inconnue';
+  if (/\b(4k|2160p|uhd)\b/.test(s)) return '4K';
+  if (/\b(1080p|fhd|full\s*hd)\b/.test(s)) return '1080p';
+  if (/\b(720p)\b/.test(s)) return '720p';
+  if (/\b(480p)\b/.test(s)) return '480p';
+  if (/\b(360p)\b/.test(s)) return '360p';
+  if (/\b(hd|hdrip|web-?dl|bluray|bdrip)\b/.test(s)) return 'HD';
+  if (/\b(sd|cam|ts|dvdrip)\b/.test(s)) return 'SD';
+  return 'Inconnue';
+}
+
+export function getQualityRank(q: QualiteType): number {
+  return QUALITY_RANK[q] ?? 0;
+}
+
+/**
+ * Extracts a clean generic provider name from any embed URL or label hint.
+ * Intentionally provider-agnostic (works across any iframe host).
+ */
+export function normalizeProvider(urlIframe: string, labelHint?: string): string {
+  try {
+    const u = new URL(urlIframe);
+    const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+    const parts = host.split('.').filter(Boolean);
+    let root = parts.length >= 2 ? parts[parts.length - 2] : parts[0] || host;
+    // Handle multi-part TLDs like co.uk
+    if (parts.length >= 3 && ['co', 'com', 'org', 'net'].includes(parts[parts.length - 2])) {
+      root = parts[parts.length - 3];
+    }
+    if (root && root.length >= 2) {
+      return root.charAt(0).toUpperCase() + root.slice(1);
+    }
+    return host;
+  } catch {
+    if (labelHint && labelHint.trim()) {
+      return labelHint.trim().slice(0, 40);
+    }
+    return 'Externe';
+  }
+}
+
+export function normalizeServerName(
+  rawName: string | null | undefined,
+  provider: string,
+  index: number
+): string {
+  const cleaned = (rawName || '').replace(/\s+/g, ' ').trim();
+  if (cleaned && cleaned.length >= 2 && cleaned.length <= 45) {
+    return cleaned;
+  }
+  return `Lecteur ${index + 1} · ${provider}`;
+}
+
+export function normalizeMediaMetadata(
+  urlSource: string,
+  rawTitle: string,
+  contextText = ''
+): {
+  media_type: MediaType;
+  titre: string;
+  titre_serie: string;
+  saison: number;
+  episode: number;
+  code_episode: string;
+  annee: number | null;
+  slug: string;
+  cle_tri: string;
+  tmdb_id: string | null;
+} {
+  const combined = `${urlSource} ${rawTitle} ${contextText}`.toLowerCase();
+
+  // Detect episode & season from URL or title
+  let saison = 0;
+  let episode = 0;
+
+  const sxeMatch =
+    `${rawTitle} ${urlSource}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
+    `${rawTitle} ${urlSource}`.match(/(\d{1,2})x(\d{1,4})/i);
+
+  if (sxeMatch) {
+    saison = parseInt(sxeMatch[1], 10);
+    episode = parseInt(sxeMatch[2], 10);
+  } else {
+    const seasonOnly = `${rawTitle} ${urlSource}`.match(/s(?:aison|eason)[\s._/-]*(\d{1,2})/i);
+    const epOnly = `${rawTitle} ${urlSource}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})/i);
+    if (seasonOnly) saison = parseInt(seasonOnly[1], 10);
+    if (epOnly) {
+      episode = parseInt(epOnly[1], 10);
+      if (saison === 0) saison = 1;
+    }
+  }
+
+  // Detect media_type
+  let media_type: MediaType = 'film';
+  if (
+    /\b(anime|animes|animé|animés|vostfr|shonen|seinen|isekai|ona|ova)\b/i.test(combined) ||
+    /\/animes?\//i.test(urlSource)
+  ) {
+    media_type = 'anime';
+  } else if (
+    saison > 0 ||
+    episode > 0 ||
+    /\/series?\//i.test(urlSource) ||
+    /\b(série|serie|saison|season|episode)\b/i.test(combined)
+  ) {
+    media_type = 'serie';
+  }
+
+  // Year extraction (1920..2035)
+  const yearMatch = `${rawTitle} ${contextText}`.match(/\b(19[2-9]\d|20[0-3]\d)\b/);
+  const annee = yearMatch ? parseInt(yearMatch[1], 10) : null;
+
+  // TMDB ID if present in metadata/URL
+  const tmdbMatch = `${contextText}`.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)|tmdb[_-]?id["':=\s]+(\d+)/i);
+  const tmdb_id = tmdbMatch ? (tmdbMatch[1] || tmdbMatch[2]) : null;
+
+  // Clean title
+  let cleanTitle = rawTitle
+    .replace(/\s*\|\s*[^|]+$/, '')
+    .replace(/\s*-\s*(?:streaming|regarder|voir|gratuit|vf|vostfr|hd).*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!cleanTitle) {
+    try {
+      const u = new URL(urlSource);
+      const lastSeg = u.pathname.split('/').filter(Boolean).pop() || 'media';
+      cleanTitle = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+    } catch {
+      cleanTitle = 'Média sans titre';
+    }
+  }
+
+  // Series base title (remove episode/season suffixes)
+  let titre_serie = cleanTitle
+    .replace(/\s*[-–:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
+    .replace(/\s*[-–:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
+    .replace(/\s*\(\d{4}\)\s*$/, '')
+    .trim();
+
+  if (!titre_serie) titre_serie = cleanTitle;
+
+  const code_episode = saison > 0 || episode > 0 ? `S${pad2(saison || 1)}E${pad2(episode)}` : '';
+  const slug = slugify(`${titre_serie}${code_episode ? `-${code_episode}` : ''}`) || 'media';
+  const cle_tri = `${slugify(titre_serie)}#${code_episode || '0000'}`;
+
+  return {
+    media_type,
+    titre: cleanTitle,
+    titre_serie,
+    saison,
+    episode,
+    code_episode,
+    annee,
+    slug,
+    cle_tri,
+    tmdb_id,
+  };
+}
+
+export function sortLecteursDeterministic<
+  T extends {
+    qualite: QualiteType;
+    langue: LangueType;
+    nom_serveur: string;
+  }
+>(items: T[]): T[] {
+  return [...items].sort((a, b) => {
+    const qDiff = (QUALITY_RANK[b.qualite] ?? 0) - (QUALITY_RANK[a.qualite] ?? 0);
+    if (qDiff !== 0) return qDiff;
+
+    const lDiff = (LANG_RANK[b.langue] ?? 0) - (LANG_RANK[a.langue] ?? 0);
+    if (lDiff !== 0) return lDiff;
+
+    const numA = parseInt(a.nom_serveur.match(/\d+/)?.[0] || '999', 10);
+    const numB = parseInt(b.nom_serveur.match(/\d+/)?.[0] || '999', 10);
+    if (numA !== numB) return numA - numB;
+
+    return a.nom_serveur.localeCompare(b.nom_serveur, 'fr');
+  });
+}
+
+export function deduplicatePlayers(candidates: ExtractedPlayerCandidate[]): ExtractedPlayerCandidate[] {
+  const seen = new Map<string, ExtractedPlayerCandidate>();
+  for (const c of candidates) {
+    const key = c.url_iframe.trim();
+    if (!key) continue;
+    const existing = seen.get(key);
+    if (!existing) {
+      seen.set(key, c);
+    } else {
+      // Keep the one with richer quality/language metadata
+      const betterQuality =
+        getQualityRank(c.qualite) > getQualityRank(existing.qualite) ? c.qualite : existing.qualite;
+      const betterLang =
+        (LANG_RANK[c.langue] ?? 0) > (LANG_RANK[existing.langue] ?? 0) ? c.langue : existing.langue;
+      seen.set(key, {
+        ...existing,
+        qualite: betterQuality,
+        langue: betterLang,
+      });
+    }
+  }
+  return sortLecteursDeterministic(Array.from(seen.values()));
+}
