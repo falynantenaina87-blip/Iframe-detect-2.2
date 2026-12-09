@@ -419,7 +419,33 @@ class RobotManager {
     };
   }
 
-  // --- Robot 1: Sitemap Discovery ---
+  private checkMemoryPressure(gcThresholdMb: number, circuitBreakerMb: number, context: string): boolean {
+    const rssBefore = getRssMb();
+    if (rssBefore > gcThresholdMb && typeof (globalThis as { gc?: () => void }).gc === 'function') {
+      (globalThis as { gc: () => void }).gc();
+    }
+    const rssAfter = getRssMb();
+    if (rssAfter > circuitBreakerMb) {
+      this.log(
+        'warn',
+        context,
+        `Coupe-circuit mémoire atteint (${rssAfter} Mo RSS > ${circuitBreakerMb} Mo) — pause/arrêt propre pour éviter un 502 OOM.`
+      );
+      return true;
+    }
+    return false;
+  }
+
+  private gunzipSafe(buffer: Buffer): Promise<string> {
+    return new Promise((resolve, reject) => {
+      zlib.gunzip(buffer, { maxOutputLength: 32 * 1024 * 1024 }, (err, out) => {
+        if (err) reject(err);
+        else resolve(out.toString('utf8'));
+      });
+    });
+  }
+
+  // --- Robot 1: Sitemap Discovery (Streamed per sub-sitemap for 512 MB RAM safety) ---
   public async runSitemapDiscovery(baseUrlInput?: string): Promise<{ discovered: number }> {
     if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
 
@@ -429,8 +455,23 @@ class RobotManager {
     }
     validateExternalUrl(baseUrlRaw);
 
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const maxSitemapsByPlan: Record<typeof profile.effectivePlan, number> = {
+      free: 150,
+      starter: 300,
+      standard: 600,
+      pro: 1500,
+    };
+    const maxSitemaps = maxSitemapsByPlan[profile.effectivePlan];
+    const supabaseConfigured = getSupabaseConfig().configured;
+
     this.beginTask('sitemap', 3);
-    this.log('info', 'sitemap', `Découverte Sitemap démarrée sur ${baseUrlRaw}`);
+    this.log(
+      'info',
+      'sitemap',
+      `Découverte Sitemap en flux continu sur ${baseUrlRaw} (${profile.label} · max ${maxSitemaps} sous-sitemaps)`
+    );
 
     const candidates = [
       `${baseUrlRaw}/sitemap_index.xml`,
@@ -440,8 +481,8 @@ class RobotManager {
     ];
 
     const visitedSitemaps = new Set<string>();
+    const queuedSitemaps = new Set<string>();
     const queue: string[] = [];
-    const collected: Array<{ url: string; lastmod: string | null }> = [];
 
     try {
       for (const c of candidates) {
@@ -450,6 +491,7 @@ class RobotManager {
           const { status, buffer } = await this.fetchBufferWithTimeout(c, 15000);
           if (status === 200 && buffer.length > 30) {
             queue.push(c);
+            queuedSitemaps.add(c);
             this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
             break;
           }
@@ -464,47 +506,101 @@ class RobotManager {
       }
 
       let processedSitemaps = 0;
-      while (queue.length > 0 && visitedSitemaps.size < 80) {
+      let totalRaw = 0;
+      let totalInserted = 0;
+      let stoppedByMemory = false;
+
+      while (queue.length > 0 && visitedSitemaps.size < maxSitemaps) {
         if (await this.waitIfPaused()) break;
+        if (this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'sitemap')) {
+          stoppedByMemory = true;
+          break;
+        }
+
         const smUrl = queue.shift()!;
         if (visitedSitemaps.has(smUrl)) continue;
         visitedSitemaps.add(smUrl);
 
-        this.updateProgress(processedSitemaps, processedSitemaps + queue.length + 1, 1, smUrl);
+        this.updateProgress(processedSitemaps, Math.min(maxSitemaps, processedSitemaps + queue.length + 1), 1, smUrl);
 
         try {
           const { status, buffer } = await this.fetchBufferWithTimeout(smUrl, 20000);
-          if (status !== 200) continue;
-          let xmlText: string;
-          if (smUrl.endsWith('.gz') || (buffer[0] === 0x1f && buffer[1] === 0x8b)) {
-            xmlText = zlib.gunzipSync(buffer).toString('utf8');
-          } else {
-            xmlText = buffer.toString('utf8');
+          if (status !== 200) {
+            processedSitemaps++;
+            continue;
           }
+          const isGz = smUrl.endsWith('.gz') || (buffer[0] === 0x1f && buffer[1] === 0x8b);
+          let xmlText = isGz ? await this.gunzipSafe(buffer) : buffer.toString('utf8');
+
           const parsed = parseSitemapXml(xmlText, smUrl);
+          xmlText = ''; // Release raw XML string immediately
+
           for (const sub of parsed.subSitemaps) {
-            if (!visitedSitemaps.has(sub)) queue.push(sub);
+            if (!visitedSitemaps.has(sub) && !queuedSitemaps.has(sub)) {
+              queue.push(sub);
+              queuedSitemaps.add(sub);
+            }
           }
-          collected.push(...parsed.entries);
+
+          const rawCount = parsed.entries.length;
+          totalRaw += rawCount;
+
+          if (rawCount > 0) {
+            const filtered = filterSitemapEntries(parsed.entries);
+            parsed.entries.length = 0;
+
+            // Flush SQLite in bounded chunks & yield event loop so /api/health always responds instantly
+            for (let i = 0; i < filtered.length; i += 1000) {
+              const chunk = filtered.slice(i, i + 1000);
+              totalInserted += insertSitemapEntriesBatch(chunk, { deferPendingCountInvalidation: true });
+              await new Promise((r) => setImmediate(r));
+            }
+
+            if (supabaseConfigured && filtered.length > 0 && !this.stopRequested) {
+              try {
+                await pushSitemapBatchToSupabase(filtered);
+              } catch (sbErr) {
+                this.log(
+                  'warn',
+                  'sitemap',
+                  `Synchro lot Supabase différée (${smUrl}) : ${sbErr instanceof Error ? sbErr.message : 'erreur'}`
+                );
+              }
+            }
+            filtered.length = 0;
+          }
+
           processedSitemaps++;
-          this.log('info', 'sitemap', `${smUrl} → ${parsed.entries.length} URLs, ${parsed.subSitemaps.length} sous-sitemaps.`);
+          this.updateProgress(processedSitemaps, Math.min(maxSitemaps, processedSitemaps + queue.length), 1, smUrl);
+          this.log(
+            'info',
+            'sitemap',
+            `${smUrl} → ${rawCount} URLs, ${parsed.subSitemaps.length} sous-sitemaps (${getRssMb()} Mo RSS).`
+          );
         } catch (err) {
+          processedSitemaps++;
           this.log('warn', 'sitemap', `Erreur lecture ${smUrl} : ${err instanceof Error ? err.message : 'inconnue'}`);
         }
+
+        // Yield between sub-sitemaps to keep event loop responsive
+        await new Promise((r) => setImmediate(r));
       }
 
-      const filtered = filterSitemapEntries(collected);
-      const inserted = insertSitemapEntriesBatch(filtered);
       setSitemapMeta('last_discovery_url', baseUrlRaw);
       setSitemapMeta('last_discovery_at', new Date().toISOString());
-      setSitemapMeta('last_discovery_count', String(inserted));
+      setSitemapMeta('last_discovery_count', String(totalInserted));
 
-      if (getSupabaseConfig().configured && filtered.length > 0) {
-        await pushSitemapBatchToSupabase(filtered);
-      }
-
-      this.log('success', 'sitemap', `Découverte terminée : ${inserted} URLs indexables retenues (${collected.length} brutes).`);
-      return { discovered: inserted };
+      const suffix = stoppedByMemory
+        ? ' (arrêt anticipé par protection RAM)'
+        : queue.length > 0
+          ? ` (plafond ${maxSitemaps} sous-sitemaps atteint)`
+          : '';
+      this.log(
+        'success',
+        'sitemap',
+        `Découverte terminée : ${totalInserted} URLs indexables retenues (${totalRaw} brutes)${suffix}.`
+      );
+      return { discovered: totalInserted };
     } finally {
       this.endTask();
     }
@@ -566,6 +662,10 @@ class RobotManager {
         if (await this.waitIfPaused()) break;
         const myIdx = index++;
         if (myIdx >= targets.length) break;
+        if (myIdx % 25 === 0 && this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'extractor')) {
+          this.stopRequested = true;
+          break;
+        }
 
         const target = targets[myIdx];
         activeWorkers++;

@@ -178,9 +178,11 @@ export function initSchema(): void {
 let statsCache: { data: StatsSummary; expiresAt: number } | null = null;
 let pendingCountCache: { count: number; expiresAt: number } | null = null;
 
-export function invalidateStatsCache(): void {
+export function invalidateStatsCache(invalidatePending = true): void {
   statsCache = null;
-  pendingCountCache = null;
+  if (invalidatePending) {
+    pendingCountCache = null;
+  }
 }
 
 export function getPendingUrlsCount(): number {
@@ -443,7 +445,10 @@ export function insertHydratedLecteursBatch(rows: LecteurRecord[]): void {
   }
 }
 
-export function insertSitemapEntriesBatch(entries: Array<{ url: string; lastmod: string | null }>): number {
+export function insertSitemapEntriesBatch(
+  entries: Array<{ url: string; lastmod: string | null }>,
+  opts: { deferPendingCountInvalidation?: boolean } = {}
+): number {
   if (entries.length === 0) return 0;
   const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
@@ -458,7 +463,7 @@ export function insertSitemapEntriesBatch(entries: Array<{ url: string; lastmod:
       stmt.run(e.url, e.lastmod ?? null, now);
     }
     db.exec('COMMIT');
-    invalidateStatsCache();
+    invalidateStatsCache(!opts.deferPendingCountInvalidation);
     return entries.length;
   } catch (err) {
     db.exec('ROLLBACK');

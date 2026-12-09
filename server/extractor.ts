@@ -60,38 +60,67 @@ function resolveSafeUrl(candidate: string, baseUrl: string): string | null {
   }
 }
 
+function decodeXmlEntities(raw: string): string {
+  const unwrapped = raw.replace(/^<!\[CDATA\[([\s\S]*?)\]\]>$/i, '$1').trim();
+  if (!unwrapped.includes('&')) return unwrapped;
+  return unwrapped
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => String.fromCharCode(Number(num)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function extractFirstXmlTag(block: string, tagName: string): string {
+  const re = new RegExp(`<(?:[a-z0-9_-]+:)?${tagName}\\b[^>]*>([\\s\\S]*?)<\\/(?:[a-z0-9_-]+:)?${tagName}>`, 'i');
+  const m = re.exec(block);
+  return m ? decodeXmlEntities(m[1]) : '';
+}
+
 export function parseSitemapXml(xmlString: string, baseUrl: string): ParsedSitemapResult {
-  const $ = cheerio.load(xmlString, { xmlMode: true });
   const subSitemaps: string[] = [];
   const entries: Array<{ url: string; lastmod: string | null }> = [];
 
-  $('sitemapindex > sitemap, sitemap').each((_, el) => {
-    const loc = $(el).find('loc').first().text().trim();
+  // Lightweight streaming tag scan: avoids building multi-MB cheerio DOM trees in Node heap
+  const sitemapRe = /<(?:[a-z0-9_-]+:)?sitemap\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?sitemap>/gi;
+  let smMatch: RegExpExecArray | null;
+  while ((smMatch = sitemapRe.exec(xmlString)) !== null) {
+    const loc = extractFirstXmlTag(smMatch[1], 'loc');
     if (loc) {
       const resolved = resolveSafeUrl(loc, baseUrl);
       if (resolved) subSitemaps.push(resolved);
     }
-  });
+  }
 
-  $('urlset > url, url').each((_, el) => {
-    const loc = $(el).find('loc').first().text().trim();
-    const lastmod = $(el).find('lastmod').first().text().trim() || null;
-    if (loc) {
-      const resolved = resolveSafeUrl(loc, baseUrl);
-      if (resolved) entries.push({ url: resolved, lastmod });
-    }
-  });
+  const urlRe = /<(?:[a-z0-9_-]+:)?url\b[^>]*>([\s\S]*?)<\/(?:[a-z0-9_-]+:)?url>/gi;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = urlRe.exec(xmlString)) !== null) {
+    const block = urlMatch[1];
+    const loc = extractFirstXmlTag(block, 'loc');
+    if (!loc) continue;
+    const resolved = resolveSafeUrl(loc, baseUrl);
+    if (!resolved) continue;
+    const lastmodRaw = extractFirstXmlTag(block, 'lastmod');
+    entries.push({ url: resolved, lastmod: lastmodRaw || null });
+  }
 
   return { subSitemaps, entries };
 }
 
+const CHILD_EPISODE_SUFFIX_RE = /(saison|season|episode|chapitre|ep-?\d|s\d+e\d+|\d+)/i;
+
 /**
  * Excludes editorial/category pages and parent showcase pages when episode/chapter URLs exist under them.
+ * Runs in O(N) via parent-prefix Set lookup so large sitemaps never block Node's event loop.
  */
 export function filterSitemapEntries(
   entries: Array<{ url: string; lastmod: string | null }>
 ): Array<{ url: string; lastmod: string | null }> {
-  const uniqueMap = new Map<string, { url: string; lastmod: string | null }>();
+  const uniqueMap = new Map<string, { entry: { url: string; lastmod: string | null }; norm: string }>();
+  const normSet = new Set<string>();
+
   for (const item of entries) {
     const trimmed = item.url.replace(/\/+$/, '');
     if (!trimmed) continue;
@@ -103,24 +132,36 @@ export function filterSitemapEntries(
       continue;
     }
     if (!uniqueMap.has(item.url)) {
-      uniqueMap.set(item.url, item);
+      const norm = trimmed.toLowerCase();
+      uniqueMap.set(item.url, { entry: item, norm });
+      normSet.add(norm);
     }
   }
 
-  const cleaned = Array.from(uniqueMap.values());
-  const normalizedPaths = cleaned.map((e) => e.url.replace(/\/+$/, '').toLowerCase());
+  const parentUrlsToExclude = new Set<string>();
+  for (const { norm } of uniqueMap.values()) {
+    const schemeIdx = norm.indexOf('://');
+    if (schemeIdx === -1) continue;
+    const firstPathSlash = norm.indexOf('/', schemeIdx + 3);
+    if (firstPathSlash === -1) continue;
 
-  // Identify parent showcase URLs that have deeper episode/chapter child URLs
-  return cleaned.filter((entry) => {
-    const norm = entry.url.replace(/\/+$/, '').toLowerCase();
-    const hasChildEpisode = normalizedPaths.some(
-      (other) =>
-        other !== norm &&
-        other.startsWith(norm + '/') &&
-        /(saison|season|episode|chapitre|ep-?\d|s\d+e\d+|\d+)/i.test(other.slice(norm.length))
-    );
-    return !hasChildEpisode;
-  });
+    let pos = norm.indexOf('/', firstPathSlash + 1);
+    while (pos !== -1) {
+      const prefix = norm.slice(0, pos);
+      if (normSet.has(prefix) && CHILD_EPISODE_SUFFIX_RE.test(norm.slice(pos))) {
+        parentUrlsToExclude.add(prefix);
+      }
+      pos = norm.indexOf('/', pos + 1);
+    }
+  }
+
+  const result: Array<{ url: string; lastmod: string | null }> = [];
+  for (const { entry, norm } of uniqueMap.values()) {
+    if (!parentUrlsToExclude.has(norm)) {
+      result.push(entry);
+    }
+  }
+  return result;
 }
 
 function tryParseJsonArrayOrObject(raw: string): unknown[] {

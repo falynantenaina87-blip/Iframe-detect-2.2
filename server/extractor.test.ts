@@ -15,7 +15,7 @@ import {
   parseSitemapXml,
   probeEmbedAvailability,
 } from './extractor.ts';
-import { clampAutopilotSettings, resolvePowerProfile } from './power.ts';
+import { clampAutopilotSettings, detectSystemRamMb, resolvePowerProfile } from './power.ts';
 
 test('normalizeMediaMetadata detects film, serie, anime and cle_tri', () => {
   const film = normalizeMediaMetadata(
@@ -172,4 +172,55 @@ test('resolvePowerProfile and clampAutopilotSettings scale from Render Free to P
   });
   assert.equal(halfSec.concurrency, 4);
   assert.equal(halfSec.interval_seconds, 0.5);
+});
+
+test('detectSystemRamMb respects Linux container cgroup limits (512 MB Render Free)', () => {
+  const ramCgroupV2 = detectSystemRamMb({
+    hostTotalBytes: 32 * 1024 * 1024 * 1024, // 32 GB physical host
+    readFileSync: (p) => {
+      if (p === '/sys/fs/cgroup/memory.max') return String(512 * 1024 * 1024);
+      throw new Error('ENOENT');
+    },
+  });
+  assert.equal(ramCgroupV2, 512);
+
+  const autoOnRenderFree = resolvePowerProfile('auto', {
+    isRenderEnv: true,
+    systemRamMb: ramCgroupV2,
+    envRenderPlan: '',
+  });
+  assert.equal(autoOnRenderFree.effectivePlan, 'free');
+  assert.equal(autoOnRenderFree.sqliteCacheKb, 2000);
+  assert.equal(autoOnRenderFree.memoryCircuitBreakerMb, 380);
+
+  const ramUnlimited = detectSystemRamMb({
+    hostTotalBytes: 4 * 1024 * 1024 * 1024,
+    readFileSync: () => 'max\n',
+  });
+  assert.equal(ramUnlimited, 4096);
+});
+
+test('parseSitemapXml decodes XML entities/CDATA and filterSitemapEntries scales O(N) on 25,000 URLs', () => {
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+  <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+    <url><loc><![CDATA[https://site.example/animes/one-piece]]></loc></url>
+    <url><loc>https://site.example/animes/one-piece/episode-1?a=1&amp;b=2</loc><lastmod>2026-12-01</lastmod></url>
+  </urlset>`;
+  const parsed = parseSitemapXml(xml, 'https://site.example/sitemap.xml');
+  assert.equal(parsed.entries.length, 2);
+  assert.equal(parsed.entries[1].url, 'https://site.example/animes/one-piece/episode-1?a=1&b=2');
+
+  const bigBatch: Array<{ url: string; lastmod: string | null }> = [];
+  for (let i = 0; i < 5000; i++) {
+    bigBatch.push({ url: `https://site.example/animes/serie-${i}`, lastmod: null });
+    for (let ep = 1; ep <= 4; ep++) {
+      bigBatch.push({ url: `https://site.example/animes/serie-${i}/episode-${ep}`, lastmod: '2026-12-01' });
+    }
+  }
+  const t0 = Date.now();
+  const filtered = filterSitemapEntries(bigBatch);
+  const elapsedMs = Date.now() - t0;
+
+  assert.equal(filtered.length, 20000);
+  assert.ok(elapsedMs < 1500, `Expected O(N) filter under 1500ms, got ${elapsedMs}ms`);
 });

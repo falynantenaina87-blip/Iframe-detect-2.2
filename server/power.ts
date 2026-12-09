@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import os from 'node:os';
 import type { PowerProfileInfo, RenderPlanTier } from './types.ts';
 
@@ -10,8 +11,40 @@ export function normalizePlanTier(raw: unknown): RenderPlanTier {
   return VALID_PLANS.has(s) ? s : 'auto';
 }
 
-export function detectSystemRamMb(): number {
-  return Math.max(256, Math.round(os.totalmem() / (1024 * 1024)));
+export function parseCgroupMemoryMb(rawText: string, hostRamMb: number): number | null {
+  const trimmed = rawText.trim();
+  if (!trimmed || trimmed === 'max') return null;
+  const bytes = Number(trimmed);
+  if (!Number.isFinite(bytes) || bytes <= 0 || bytes >= 1e15) return null;
+  const mb = Math.round(bytes / (1024 * 1024));
+  if (mb < 128 || mb > hostRamMb) return null;
+  return mb;
+}
+
+export function detectSystemRamMb(opts: { readFileSync?: (p: string, enc: BufferEncoding) => string; hostTotalBytes?: number } = {}): number {
+  const hostBytes = opts.hostTotalBytes ?? os.totalmem();
+  const hostMb = Math.max(256, Math.round(hostBytes / (1024 * 1024)));
+  const reader = opts.readFileSync ?? ((p: string, enc: BufferEncoding) => fs.readFileSync(p, enc));
+
+  const cgroupPaths = [
+    '/sys/fs/cgroup/memory.max',
+    '/sys/fs/cgroup/memory/memory.limit_in_bytes',
+  ];
+
+  let effectiveMb = hostMb;
+  for (const cgPath of cgroupPaths) {
+    try {
+      const content = reader(cgPath, 'utf8');
+      const cgMb = parseCgroupMemoryMb(content, hostMb);
+      if (cgMb !== null && cgMb < effectiveMb) {
+        effectiveMb = cgMb;
+      }
+    } catch {
+      // Cgroup file unavailable on non-Linux or restricted host
+    }
+  }
+
+  return Math.max(256, effectiveMb);
 }
 
 export function resolveEffectiveTier(
