@@ -19,6 +19,9 @@ import {
   insertNewDiscoveredSitemapUrls,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
+  isUrlAlreadyInFilms,
+  markExistingFilmsAsScanned,
+  markSitemapEntriesBatchExtracted,
   markSitemapEntryScanned,
   saveAutopilotConfig,
   setSitemapMeta,
@@ -49,6 +52,7 @@ import {
   validateExternalUrl,
 } from './normalizer.ts';
 import {
+  fetchExistingFilmUrlsInSupabase,
   fullSyncLocalToSupabase,
   getRssMb,
   getSupabaseConfig,
@@ -218,19 +222,57 @@ class RobotManager {
     return headers;
   }
 
-  private async fetchTextWithTimeout(rawUrl: string, timeoutMs = 15000): Promise<{
+  private isTransientNetworkError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const name = 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+    const msg = 'message' in err ? String((err as { message?: unknown }).message || '') : '';
+    return (
+      name === 'TimeoutError' ||
+      name === 'AbortError' ||
+      /timeout|aborted|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|fetch failed/i.test(
+        msg
+      )
+    );
+  }
+
+  private async fetchTextWithTimeout(
+    rawUrl: string,
+    timeoutMs = 25000,
+    retries = 1
+  ): Promise<{
     status: number;
     text: string;
     finalUrl: string;
   }> {
     validateExternalUrl(rawUrl);
-    const res = await fetch(rawUrl, {
-      headers: this.getSourceHeaders(),
-      redirect: 'follow',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await res.text();
-    return { status: res.status, text, finalUrl: res.url || rawUrl };
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetch(rawUrl, {
+          headers: this.getSourceHeaders(),
+          redirect: 'follow',
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        const text = await res.text();
+        if (
+          (res.status === 502 || res.status === 503 || res.status === 504) &&
+          attempt < retries &&
+          !this.stopRequested
+        ) {
+          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 600)));
+          continue;
+        }
+        return { status: res.status, text, finalUrl: res.url || rawUrl };
+      } catch (err) {
+        lastError = err;
+        if (attempt < retries && !this.stopRequested && this.isTransientNetworkError(err)) {
+          await new Promise((r) => setTimeout(r, 1200 + Math.round(Math.random() * 800)));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Erreur réseau');
   }
 
   private async fetchBufferWithTimeout(rawUrl: string, timeoutMs = 20000): Promise<{
@@ -340,6 +382,7 @@ class RobotManager {
         }
       })
       .catch((err) => {
+        markExistingFilmsAsScanned();
         this.hydrating = false;
         this.hydrationMessage = null;
         const msg = err instanceof Error ? err.message : 'Erreur hydratation';
@@ -369,7 +412,7 @@ class RobotManager {
       }
       html = demo;
     } else {
-      const fetched = await this.fetchTextWithTimeout(finalUrl, 15000);
+      const fetched = await this.fetchTextWithTimeout(finalUrl, 25000, 1);
       httpStatus = fetched.status;
       html = fetched.text;
       finalUrl = fetched.finalUrl;
@@ -475,12 +518,16 @@ class RobotManager {
       const knownServerLabels = new Set(result.lecteurs.map((l) => l.nom_serveur.trim().toLowerCase()));
       const baseParsed = new URL(finalUrl);
       let probesWithoutNew = 0;
+      let consecutiveNetworkErrors = 0;
       let anyNewFound = false;
 
-      const tryProbeUrl = async (targetHref: string, label: string): Promise<boolean> => {
+      const tryProbeUrl = async (
+        targetHref: string,
+        label: string
+      ): Promise<{ foundNew: boolean; networkError: boolean }> => {
         try {
-          const altRes = await this.fetchTextWithTimeout(targetHref, 10000);
-          if (altRes.status !== 200) return false;
+          const altRes = await this.fetchTextWithTimeout(targetHref, 12000, 0);
+          if (altRes.status !== 200) return { foundNew: false, networkError: false };
           const altExtracted = extractPlayersFromHtml(altRes.text, altRes.finalUrl);
           let foundNew = false;
           for (const cand of altExtracted.lecteurs) {
@@ -496,9 +543,9 @@ class RobotManager {
               anyNewFound = true;
             }
           }
-          return foundNew;
+          return { foundNew, networkError: false };
         } catch {
-          return false;
+          return { foundNew: false, networkError: true };
         }
       };
 
@@ -518,14 +565,21 @@ class RobotManager {
         }
         if (targetHref === finalUrl) continue;
 
-        let foundNew = await tryProbeUrl(targetHref, opt.label);
-        if (!foundNew && !anyNewFound && opt.paramName === 'host') {
+        let probeRes = await tryProbeUrl(targetHref, opt.label);
+        if (!probeRes.foundNew && !probeRes.networkError && !anyNewFound && opt.paramName === 'host') {
           const serverAlt = new URL(baseParsed.href);
           serverAlt.searchParams.set('server', opt.value);
-          foundNew = await tryProbeUrl(serverAlt.href, opt.label);
+          probeRes = await tryProbeUrl(serverAlt.href, opt.label);
         }
 
-        if (!foundNew) {
+        if (probeRes.networkError) {
+          consecutiveNetworkErrors++;
+          if (consecutiveNetworkErrors >= 2) break;
+        } else {
+          consecutiveNetworkErrors = 0;
+        }
+
+        if (!probeRes.foundNew) {
           probesWithoutNew++;
           if (!anyNewFound && probesWithoutNew >= 3) break;
         } else {
@@ -802,11 +856,30 @@ class RobotManager {
   }
 
   // --- Robot 2: Multi-Player Extractor ---
+  private async filterOutRemoteExistingUrls(
+    candidates: Array<{ url: string; lastmod: string | null }>
+  ): Promise<{ remaining: Array<{ url: string; lastmod: string | null }>; skippedCount: number }> {
+    if (candidates.length === 0 || !getSupabaseConfig().configured) {
+      return { remaining: candidates, skippedCount: 0 };
+    }
+    const existingSet = await fetchExistingFilmUrlsInSupabase(candidates.map((c) => c.url));
+    if (existingSet.size === 0) {
+      return { remaining: candidates, skippedCount: 0 };
+    }
+    const alreadyUrls = Array.from(existingSet);
+    markSitemapEntriesBatchExtracted(alreadyUrls);
+    const remaining = candidates.filter((c) => !existingSet.has(c.url));
+    return { remaining, skippedCount: alreadyUrls.length };
+  }
+
   public async runExtractor(options: { forceRescan?: boolean; concurrency?: number; delayMs?: number } = {}): Promise<{
     processed: number;
     saved: number;
   }> {
     if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+    if (this.hydrating) {
+      throw new Error('Restauration initiale depuis Supabase en cours — veuillez patienter avant de lancer l’extraction.');
+    }
 
     const cfg = getAutopilotConfig();
     const profile = resolvePowerProfile(cfg.power_plan);
@@ -815,9 +888,26 @@ class RobotManager {
     const forceRescan = Boolean(options.forceRescan);
     const batchSize = profile.supabaseBatchSize;
 
-    const initialTargets = getUrlsForExtraction(forceRescan, 2000);
+    const filterBatch = async (): Promise<Array<{ url: string; lastmod: string | null }>> => {
+      for (let round = 0; round < 10; round++) {
+        const raw = getUrlsForExtraction(forceRescan, 2000);
+        if (raw.length === 0 || forceRescan) return raw;
+        const { remaining, skippedCount } = await this.filterOutRemoteExistingUrls(raw);
+        if (skippedCount > 0) {
+          this.log(
+            'info',
+            'extractor',
+            `${skippedCount} animé(s)/épisode(s) déjà présent(s) en base ignoré(s).`
+          );
+        }
+        if (remaining.length > 0) return remaining;
+      }
+      return [];
+    };
+
+    const initialTargets = await filterBatch();
     if (initialTargets.length === 0) {
-      this.log('info', 'extractor', 'Aucune nouvelle URL à extraire dans sitemap_entries.');
+      this.log('info', 'extractor', 'Aucune nouvelle URL à extraire : tous les éléments connus sont déjà à jour.');
       return { processed: 0, saved: 0 };
     }
 
@@ -835,9 +925,12 @@ class RobotManager {
     let index = 0;
     let processed = 0;
     let saved = 0;
+    let skippedExisting = 0;
     let discoveredExtra = 0;
     let activeWorkers = 0;
     let memoryAborted = false;
+    let consecutiveTimeouts = 0;
+    let throttleHintShown = false;
     const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
     const syncLecteursBuffer: LecteurRecord[] = [];
 
@@ -870,23 +963,34 @@ class RobotManager {
         }
 
         const target = targets[myIdx];
+        if (!forceRescan && isUrlAlreadyInFilms(target.url)) {
+          markSitemapEntryScanned(target.url, 'extracted');
+          skippedExisting++;
+          processed++;
+          continue;
+        }
+
         activeWorkers++;
         const currentTotal = Math.max(this.progress.total, targets.length);
         this.updateProgress(processed, currentTotal, activeWorkers, target.url);
 
         try {
           const preview = await this.extractSingleUrlPreview(target.url, { persist: false });
+          consecutiveTimeouts = 0;
 
-          // Queue any episode/season URLs discovered on this anime or episode page
+          // Queue any new episode/season URLs discovered on this anime or episode page
           const extraEps = preview.result.discoveredEpisodeUrls || [];
           if (extraEps.length > 0) {
             const newlyInserted = insertNewDiscoveredSitemapUrls(extraEps);
             if (newlyInserted.length > 0) {
-              discoveredExtra += newlyInserted.length;
-              for (const epUrl of newlyInserted) {
-                if (!seenTargetUrls.has(epUrl)) {
-                  seenTargetUrls.add(epUrl);
-                  targets.push({ url: epUrl, lastmod: null });
+              const { remaining } = forceRescan
+                ? { remaining: newlyInserted.map((u) => ({ url: u, lastmod: null })) }
+                : await this.filterOutRemoteExistingUrls(newlyInserted.map((u) => ({ url: u, lastmod: null })));
+              discoveredExtra += remaining.length;
+              for (const item of remaining) {
+                if (!seenTargetUrls.has(item.url)) {
+                  seenTargetUrls.add(item.url);
+                  targets.push(item);
                 }
               }
             }
@@ -913,14 +1017,28 @@ class RobotManager {
           }
         } catch (err) {
           markSitemapEntryScanned(target.url, 'error');
+          if (this.isTransientNetworkError(err)) {
+            consecutiveTimeouts++;
+            if (consecutiveTimeouts >= 3 && !throttleHintShown && concurrency > 6) {
+              throttleHintShown = true;
+              this.log(
+                'warn',
+                'extractor',
+                `Timeouts répétés avec ${concurrency} robots (${delayMs}ms) : le site source ralentit ou limite les requêtes simultanées. Réduisez à 4–6 robots et 300–500ms si cela persiste.`
+              );
+            }
+          }
           this.log('error', 'extractor', `Erreur sur ${target.url} : ${err instanceof Error ? err.message : 'inconnue'}`);
         } finally {
           activeWorkers--;
           processed++;
           const latestTotal = Math.max(this.progress.total, targets.length);
           this.updateProgress(processed, latestTotal, activeWorkers, target.url);
-          if (delayMs > 0 && !this.stopRequested) {
-            await new Promise((r) => setTimeout(r, delayMs));
+          if (!this.stopRequested) {
+            const adaptivePause = consecutiveTimeouts >= 3 ? Math.max(delayMs, 1500) : delayMs;
+            if (adaptivePause > 0) {
+              await new Promise((r) => setTimeout(r, adaptivePause));
+            }
           }
         }
       }
@@ -932,7 +1050,8 @@ class RobotManager {
         if (this.stopRequested || memoryAborted || forceRescan) break;
 
         // Fetch next pending chunk from SQLite if more URLs remain
-        const nextBatch = getUrlsForExtraction(false, 2000).filter((t) => !seenTargetUrls.has(t.url));
+        const nextBatchRaw = await filterBatch();
+        const nextBatch = nextBatchRaw.filter((t) => !seenTargetUrls.has(t.url));
         if (nextBatch.length === 0) break;
         const resumeIdx = targets.length;
         for (const t of nextBatch) {
@@ -943,7 +1062,12 @@ class RobotManager {
       }
       await flushSupabaseBatch();
       const extraMsg = discoveredExtra > 0 ? `, ${discoveredExtra} épisode(s) supplémentaire(s) découvert(s)` : '';
-      this.log('success', 'extractor', `Extraction terminée : ${processed} analysée(s), ${saved} fiche(s) sauvegardée(s)${extraMsg}.`);
+      const skipMsg = skippedExisting > 0 ? `, ${skippedExisting} déjà en base ignoré(s)` : '';
+      this.log(
+        'success',
+        'extractor',
+        `Extraction terminée : ${processed} analysée(s), ${saved} fiche(s) sauvegardée(s)${skipMsg}${extraMsg}.`
+      );
       return { processed, saved };
     } finally {
       this.endTask();
@@ -1155,7 +1279,9 @@ class RobotManager {
     for (const s of sampleUrls) {
       if (this.cycleStopRequested) return { ok: false, issue: 'Arrêté par l’opérateur' };
       try {
-        const preview = await this.extractSingleUrlPreview(s.url);
+        const preview = await this.extractSingleUrlPreview(s.url, {
+          persist: !isUrlAlreadyInFilms(s.url),
+        });
         if (preview.httpStatus === 403 || preview.httpStatus === 429 || preview.blockedReason?.includes('anti-bot')) {
           const msg = `Pré-vol bloqué (HTTP ${preview.httpStatus}) sur ${s.url}`;
           await this.notify(
@@ -1185,6 +1311,10 @@ class RobotManager {
   public async runAutopilotCycle(): Promise<void> {
     if (this.running) {
       this.log('warn', 'autopilot', 'Cycle ignoré : un autre robot est déjà actif.');
+      return;
+    }
+    if (this.hydrating) {
+      this.log('info', 'autopilot', 'Cycle différé : restauration initiale Supabase en cours.');
       return;
     }
 

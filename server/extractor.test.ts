@@ -410,3 +410,73 @@ test('Madara episode & overview pages discover all episodes, all 7 hosts, and di
     'https://source1.test/anime/red-river/red-river-23-vostfr/',
   ]);
 });
+
+test('post-deployment hydration skips already-indexed animes and trailing-slash variants', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const tmpDbPath = path.join(os.tmpdir(), `mediaindex-test-${process.pid}-${Date.now()}.db`);
+  process.env.SQLITE_DB_PATH = tmpDbPath;
+
+  try {
+    const dbMod = await import('./db.ts');
+    dbMod.initSchema();
+
+    // Simulate Supabase hydration restoring films (with trailing slash) and sitemap_entries (with last_scanned_at = NULL)
+    dbMod.insertHydratedFilmsBatch([
+      {
+        id: 101,
+        media_type: 'anime',
+        titre: 'Red River 01 VOSTFR',
+        titre_serie: 'Red River',
+        saison: 1,
+        episode: 1,
+        code_episode: 'S01E01',
+        annee: null,
+        slug: 'red-river-01-vostfr',
+        cle_tri: 'red-river#S01E01',
+        tmdb_id: null,
+        url_source: 'https://source1.test/anime/red-river/red-river-01-vostfr/',
+        lastmod: '2026-12-01',
+        date_ajout: '2026-12-01T00:00:00.000Z',
+      },
+    ]);
+
+    dbMod.insertSitemapEntriesBatch([
+      { url: 'https://source1.test/anime/red-river/red-river-01-vostfr/', lastmod: '2026-12-02' },
+      { url: 'https://source1.test/anime/red-river/red-river-01-vostfr', lastmod: '2026-12-02' },
+      { url: 'https://source1.test/anime/red-river/red-river-02-vostfr/', lastmod: '2026-12-02' },
+    ]);
+
+    const marked = dbMod.markExistingFilmsAsScanned();
+    assert.equal(marked, 2);
+
+    const pendingCount = dbMod.getPendingUrlsCount();
+    assert.equal(pendingCount, 1);
+
+    const queue = dbMod.getUrlsForExtraction(false, 100);
+    assert.deepEqual(
+      queue.map((q) => q.url),
+      ['https://source1.test/anime/red-river/red-river-02-vostfr/']
+    );
+
+    // Dynamically discovering episode 01 again should not re-queue it
+    const newlyInserted = dbMod.insertNewDiscoveredSitemapUrls([
+      'https://source1.test/anime/red-river/red-river-01-vostfr/',
+      'https://source1.test/anime/red-river/red-river-03-vostfr/',
+    ]);
+    assert.deepEqual(newlyInserted, ['https://source1.test/anime/red-river/red-river-03-vostfr/']);
+
+    dbMod.db.close();
+  } finally {
+    delete process.env.SQLITE_DB_PATH;
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${tmpDbPath}${suffix}`);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+});
+

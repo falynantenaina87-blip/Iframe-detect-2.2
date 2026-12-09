@@ -73,6 +73,10 @@ app.get('/api/supabase/status', async (_req, res) => {
 });
 
 app.post('/api/supabase/sync', (_req, res) => {
+  if (robotManager.isHydrating()) {
+    res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
+    return;
+  }
   if (robotManager.getStatus().running) {
     res.status(409).json({ error: 'Un robot est déjà actif.' });
     return;
@@ -179,6 +183,10 @@ app.post('/api/robots/sitemap/import', (req, res) => {
 
 // Robot 2: Multi-Player Extractor
 app.post('/api/robots/extractor/start', (req, res) => {
+  if (robotManager.isHydrating()) {
+    res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
+    return;
+  }
   if (robotManager.getStatus().running) {
     res.status(409).json({ error: 'Un robot est déjà actif.' });
     return;
@@ -225,6 +233,10 @@ app.post('/api/robots/quality/start', (req, res) => {
 
 // Autopilot & Lifecycle Controls
 app.post('/api/robots/autopilot/run', (_req, res) => {
+  if (robotManager.isHydrating()) {
+    res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
+    return;
+  }
   if (robotManager.getStatus().running) {
     res.status(409).json({ error: 'Un robot est déjà actif.' });
     return;

@@ -6,6 +6,7 @@ import {
   insertHydratedLecteursBatch,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
+  markExistingFilmsAsScanned,
   walCheckpointTruncate,
 } from './db.ts';
 
@@ -301,6 +302,7 @@ export async function hydrateFromSupabase(callbacks: {
     if (batchLen < PAGE_SIZE) break;
   }
 
+  markExistingFilmsAsScanned();
   walCheckpointTruncate();
   invalidateStatsCache();
   return {
@@ -309,6 +311,64 @@ export async function hydrateFromSupabase(callbacks: {
     lecteurs: lecteursLoaded,
     sitemap: sitemapLoaded,
   };
+}
+
+/**
+ * Checks in small REST batches whether candidate URLs already exist in Supabase `films`
+ * (including trailing-slash variants), preventing re-extraction after redeploy even with
+ * SKIP_INITIAL_HYDRATION=true or partial memory hydration.
+ */
+export async function fetchExistingFilmUrlsInSupabase(urls: string[]): Promise<Set<string>> {
+  const existingInputUrls = new Set<string>();
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured || urls.length === 0) return existingInputUrls;
+
+  // Map every normalized variant back to the candidate input URL(s)
+  const variantToInputs = new Map<string, string[]>();
+  const uniqueVariants: string[] = [];
+  for (const raw of urls) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const noSlash = trimmed.replace(/\/+$/, '');
+    const variants = [trimmed, noSlash, `${noSlash}/`];
+    for (const v of variants) {
+      const list = variantToInputs.get(v);
+      if (list) {
+        if (!list.includes(raw)) list.push(raw);
+      } else {
+        variantToInputs.set(v, [raw]);
+        uniqueVariants.push(v);
+      }
+    }
+  }
+
+  // Query 40 variants per request so URL length stays well below PostgREST limits
+  for (let i = 0; i < uniqueVariants.length; i += 40) {
+    const slice = uniqueVariants.slice(i, i + 40);
+    const inList = slice.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+    try {
+      const endpoint = `${cfg.url}/rest/v1/films?select=url_source&url_source=in.(${encodeURIComponent(inList)})`;
+      const res = await fetch(endpoint, {
+        headers: getHeaders(cfg.key),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!res.ok) continue;
+      const rows = (await res.json()) as Array<{ url_source?: string }>;
+      if (Array.isArray(rows)) {
+        for (const r of rows) {
+          if (!r?.url_source) continue;
+          const matchedInputs = variantToInputs.get(r.url_source) || [];
+          for (const inp of matchedInputs) {
+            existingInputUrls.add(inp);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: fall back to local SQLite check
+    }
+  }
+
+  return existingInputUrls;
 }
 
 export async function pushFilmsAndLecteursToSupabase(

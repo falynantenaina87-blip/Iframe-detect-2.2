@@ -233,9 +233,15 @@ export function getPendingUrlsCount(): number {
       SELECT COUNT(*) AS cnt
       FROM sitemap_entries s
       LEFT JOIN films f ON f.url_source = s.url
-      WHERE s.last_scanned_at IS NULL
-         OR (f.id IS NULL AND s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
-         OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
+      WHERE f.id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM films f2
+          WHERE f2.url_source IN (rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+        )
+        AND (
+          s.last_scanned_at IS NULL
+          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
+        )
     `
     )
     .get() as { cnt: number };
@@ -527,17 +533,87 @@ export function getSitemapMetaAll(): Record<string, string> {
   return out;
 }
 
+export function isUrlAlreadyInFilms(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  const noSlash = trimmed.replace(/\/+$/, '');
+  const withSlash = `${noSlash}/`;
+  const row = db
+    .prepare(`SELECT 1 AS found FROM films WHERE url_source IN (?, ?, ?) LIMIT 1`)
+    .get(trimmed, noSlash, withSlash) as { found?: number } | undefined;
+  return Boolean(row?.found);
+}
+
+export function markExistingFilmsAsScanned(): number {
+  const info = db
+    .prepare(
+      `
+      UPDATE sitemap_entries
+      SET last_scanned_at = COALESCE(last_scanned_at, ?),
+          scan_status = 'extracted'
+      WHERE scan_status != 'extracted'
+        AND EXISTS (
+          SELECT 1 FROM films f
+          WHERE f.url_source IN (
+            sitemap_entries.url,
+            rtrim(sitemap_entries.url, '/'),
+            rtrim(sitemap_entries.url, '/') || '/'
+          )
+        )
+    `
+    )
+    .run(new Date().toISOString());
+  const updated = Number(info.changes || 0);
+  if (updated > 0) {
+    invalidateStatsCache();
+  }
+  return updated;
+}
+
+export function markSitemapEntriesBatchExtracted(urls: string[]): void {
+  if (urls.length === 0) return;
+  const now = new Date().toISOString();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const stmt = db.prepare(
+      `UPDATE sitemap_entries SET last_scanned_at = COALESCE(last_scanned_at, ?), scan_status = 'extracted' WHERE url = ?`
+    );
+    for (const u of urls) {
+      stmt.run(now, u);
+    }
+    db.exec('COMMIT');
+    invalidateStatsCache();
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
 export function insertNewDiscoveredSitemapUrls(urls: string[]): string[] {
   if (urls.length === 0) return [];
   const now = new Date().toISOString();
   const inserted: string[] = [];
   db.exec('BEGIN IMMEDIATE');
   try {
-    const stmt = db.prepare(`INSERT OR IGNORE INTO sitemap_entries (url, lastmod, discovered_at) VALUES (?, NULL, ?)`);
+    const insertStmt = db.prepare(
+      `INSERT OR IGNORE INTO sitemap_entries (url, lastmod, discovered_at) VALUES (?, NULL, ?)`
+    );
+    const checkFilmStmt = db.prepare(
+      `SELECT 1 AS found FROM films WHERE url_source IN (?, ?, ?) LIMIT 1`
+    );
+    const markExtractedStmt = db.prepare(
+      `UPDATE sitemap_entries SET last_scanned_at = ?, scan_status = 'extracted' WHERE url = ?`
+    );
     for (const u of urls) {
-      const info = stmt.run(u, now);
+      const info = insertStmt.run(u, now);
       if (Number(info.changes) > 0) {
-        inserted.push(u);
+        const noSlash = u.replace(/\/+$/, '');
+        const existing = checkFilmStmt.get(u, noSlash, `${noSlash}/`) as { found?: number } | undefined;
+        if (existing?.found) {
+          markExtractedStmt.run(now, u);
+        } else {
+          inserted.push(u);
+        }
       }
     }
     db.exec('COMMIT');
@@ -555,14 +631,17 @@ export function getPreflightCandidateUrls(limit = 3): Array<{ url: string }> {
   return db
     .prepare(
       `
-      SELECT url FROM sitemap_entries
+      SELECT s.url
+      FROM sitemap_entries s
+      LEFT JOIN films f ON f.url_source = s.url
       ORDER BY
+        CASE WHEN f.id IS NULL AND s.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
         CASE
-          WHEN url GLOB '*://*/*/*/*' THEN 0
-          WHEN lower(url) LIKE '%episode%' OR lower(url) LIKE '%vostfr%' OR lower(url) LIKE '%-vf%' OR lower(url) LIKE '%/film%' THEN 1
+          WHEN s.url GLOB '*://*/*/*/*' THEN 0
+          WHEN lower(s.url) LIKE '%episode%' OR lower(s.url) LIKE '%vostfr%' OR lower(s.url) LIKE '%-vf%' OR lower(s.url) LIKE '%/film%' THEN 1
           ELSE 2
         END ASC,
-        discovered_at DESC
+        s.discovered_at DESC
       LIMIT ?
     `
     )
@@ -604,9 +683,15 @@ export function getUrlsForExtraction(forceRescan: boolean, limit = 5000): Array<
       SELECT s.url, s.lastmod
       FROM sitemap_entries s
       LEFT JOIN films f ON f.url_source = s.url
-      WHERE s.last_scanned_at IS NULL
-         OR (f.id IS NULL AND s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
-         OR (s.lastmod IS NOT NULL AND f.lastmod IS NOT NULL AND s.lastmod != f.lastmod)
+      WHERE f.id IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM films f2
+          WHERE f2.url_source IN (rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+        )
+        AND (
+          s.last_scanned_at IS NULL
+          OR (s.scan_status = 'error' AND s.last_scanned_at < datetime('now', '-6 hours'))
+        )
       ORDER BY
         CASE WHEN s.last_scanned_at IS NULL THEN 0 ELSE 1 END ASC,
         ${priorityExpr},
