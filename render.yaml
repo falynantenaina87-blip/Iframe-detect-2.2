@@ -3,12 +3,14 @@ services:
     name: mediaindex-ifram-detec
     runtime: node
     plan: free
-    buildCommand: npm install --include=dev && npm run build
+    buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: 22.14.0
       - key: RENDER
         value: "true"
       - key: NODE_OPTIONS
