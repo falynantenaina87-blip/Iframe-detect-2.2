@@ -4,13 +4,13 @@ services:
     runtime: node
     plan: free
     buildCommand: npm install --include=dev --legacy-peer-deps && npm run build
-    startCommand: npm start
+    startCommand: node --experimental-strip-types server.ts
     healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: NODE_VERSION
-        value: 22.14.0
+        value: "22"
       - key: RENDER
         value: "true"
       - key: NODE_OPTIONS
