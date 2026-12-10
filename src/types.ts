@@ -131,12 +131,37 @@ export interface StatsSummary {
   filmsCount: number;
   seriesCount: number;
   animesCount: number;
+  zeroLecteursCount: number;
+  animesZeroLecteursCount: number;
+  emptySitemapAnimesCount: number;
   totalLecteurs: number;
   hdCount: number;
   providersCount: number;
   sitemapCount: number;
   pendingUrlsCount: number;
   cachedAt: string;
+}
+
+export interface ZeroLecteursSampleItem {
+  id: number | null;
+  media_type: MediaType;
+  titre: string;
+  titre_serie: string;
+  code_episode: string;
+  url_source: string;
+  source: 'films' | 'sitemap' | 'supabase';
+}
+
+export interface ZeroLecteursSummary {
+  mediaType: 'anime' | 'all';
+  zeroLecteursFilmsCount: number;
+  zeroLecteursSeriesCount: number;
+  emptySitemapCount: number;
+  withLecteursIgnoredCount: number;
+  remoteZeroLecteursCount: number | null;
+  totalCandidates: number;
+  samples: ZeroLecteursSampleItem[];
+  checkedAt: string;
 }
 
 export interface SupabaseStatusSummary {

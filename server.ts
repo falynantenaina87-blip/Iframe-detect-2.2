@@ -8,8 +8,10 @@ import {
   getNotifications,
   getSitemapMetaAll,
   getStatsSummary,
+  getZeroLecteursSummary,
   initSchema,
   insertSitemapEntriesBatch,
+  isUrlAlreadyInFilmsWithLecteurs,
   iterateFlatLinksForExport,
   iterateGroupedFilmsForExport,
   iterateSitemapForExport,
@@ -20,6 +22,7 @@ import {
 } from './server/db.ts';
 import { robotManager } from './server/robots.ts';
 import {
+  fetchRemoteZeroLecteurFilms,
   getSupabaseConfig,
   getSupabaseSchemaSql,
   testSupabaseConnection,
@@ -235,6 +238,74 @@ app.post('/api/robots/extract-anime', (req, res) => {
   res.json({ started: true });
 });
 
+// Zero-Lecteur Detection & Targeted Re-analysis (strictly ignores entries with players)
+app.get('/api/robots/zero-lecteurs', async (req, res) => {
+  try {
+    const mediaType = req.query.mediaType === 'all' ? 'all' : 'anime';
+    const includeEmptySitemap = req.query.includeEmptySitemap !== '0' && req.query.includeEmptySitemap !== 'false';
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const checkSupabase = req.query.checkSupabase === '1' || req.query.checkSupabase === 'true';
+
+    const summary = getZeroLecteursSummary({ mediaType, includeEmptySitemap, limit });
+
+    if (checkSupabase && getSupabaseConfig().configured) {
+      try {
+        const remote = await fetchRemoteZeroLecteurFilms({ mediaType, limit: 1500 });
+        const existingSampleKeys = new Set(summary.samples.map((s) => s.url_source.replace(/\/+$/, '')));
+        let remoteOnlyZeroCount = 0;
+        for (const rf of remote.zeroFilms) {
+          const key = rf.url_source.replace(/\/+$/, '');
+          if (isUrlAlreadyInFilmsWithLecteurs(rf.url_source)) continue;
+          if (!existingSampleKeys.has(key)) {
+            remoteOnlyZeroCount++;
+            if (summary.samples.length < limit) {
+              existingSampleKeys.add(key);
+              summary.samples.push(rf);
+            }
+          }
+        }
+        summary.remoteZeroLecteursCount = remote.zeroFilms.length;
+        summary.totalCandidates += remoteOnlyZeroCount;
+        if (remote.withLecteursCount > summary.withLecteursIgnoredCount) {
+          summary.withLecteursIgnoredCount = remote.withLecteursCount;
+        }
+      } catch {
+        // Non-fatal: return local detection summary
+      }
+    }
+
+    res.json(summary);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Erreur lors de la détection des animés à 0 lecteur.',
+    });
+  }
+});
+
+app.post('/api/robots/zero-lecteurs/start', (req, res) => {
+  if (robotManager.isHydrating()) {
+    res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
+    return;
+  }
+  if (robotManager.getStatus().running) {
+    res.status(409).json({ error: 'Un robot est déjà actif.' });
+    return;
+  }
+
+  const mediaType = req.body?.mediaType === 'all' ? 'all' : 'anime';
+  const includeEmptySitemap = req.body?.includeEmptySitemap !== undefined ? Boolean(req.body.includeEmptySitemap) : true;
+  const checkSupabase = req.body?.checkSupabase !== undefined ? Boolean(req.body.checkSupabase) : true;
+  const concurrency = req.body?.concurrency !== undefined ? Number(req.body.concurrency) : undefined;
+  const delayMs = req.body?.delayMs !== undefined ? Number(req.body.delayMs) : undefined;
+
+  void robotManager
+    .runZeroLecteursScan({ mediaType, includeEmptySitemap, checkSupabase, concurrency, delayMs })
+    .catch((err) => {
+      robotManager.log('error', 'zero_lecteurs', err instanceof Error ? err.message : 'Erreur réanalyse 0 lecteur');
+    });
+  res.json({ started: true });
+});
+
 // Robot 3: Non-destructive Link Availability Check
 app.post('/api/robots/health/start', (req, res) => {
   if (robotManager.getStatus().running) {
@@ -344,10 +415,14 @@ app.get('/api/catalog', (req, res) => {
   const search = typeof req.query.search === 'string' ? req.query.search : '';
   const mediaType = typeof req.query.mediaType === 'string' ? req.query.mediaType : 'all';
   const langue = typeof req.query.langue === 'string' ? req.query.langue : 'all';
+  const lecteursFilter =
+    req.query.lecteursFilter === 'zero' || req.query.lecteursFilter === 'with_lecteurs'
+      ? req.query.lecteursFilter
+      : 'all';
   const page = Number(req.query.page) || 1;
   const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 100));
 
-  const result = queryCatalogue({ mode, search, mediaType, langue, page, pageSize });
+  const result = queryCatalogue({ mode, search, mediaType, langue, lecteursFilter, page, pageSize });
   res.json(result);
 });
 

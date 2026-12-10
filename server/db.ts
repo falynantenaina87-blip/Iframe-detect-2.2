@@ -15,6 +15,8 @@ import type {
   SitemapEntry,
   StatsSummary,
   StatutType,
+  ZeroLecteursSampleItem,
+  ZeroLecteursSummary,
 } from './types.ts';
 import { sortLecteursDeterministic } from './normalizer.ts';
 import {
@@ -263,11 +265,28 @@ export function getStatsSummary(forceRefresh = false): StatsSummary {
         COUNT(*) AS totalFilms,
         SUM(CASE WHEN media_type = 'film' THEN 1 ELSE 0 END) AS filmsCount,
         SUM(CASE WHEN media_type = 'serie' THEN 1 ELSE 0 END) AS seriesCount,
-        SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END) AS animesCount
+        SUM(CASE WHEN media_type = 'anime' THEN 1 ELSE 0 END) AS animesCount,
+        SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = films.id) THEN 1 ELSE 0 END) AS zeroLecteursCount,
+        SUM(CASE WHEN media_type = 'anime' AND NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = films.id) THEN 1 ELSE 0 END) AS animesZeroLecteursCount
       FROM films
     `
     )
     .get() as Record<string, number>;
+
+  const emptySitemapRow = db
+    .prepare(
+      `
+      SELECT COUNT(*) AS cnt
+      FROM sitemap_entries s
+      WHERE s.scan_status IN ('empty', 'error')
+        AND NOT EXISTS (
+          SELECT 1 FROM films f
+          JOIN lecteurs l ON l.film_id = f.id
+          WHERE f.url_source IN (s.url, rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+        )
+    `
+    )
+    .get() as { cnt: number };
 
   const lecteurRow = db
     .prepare(
@@ -292,6 +311,9 @@ export function getStatsSummary(forceRefresh = false): StatsSummary {
     filmsCount: Number(filmRow?.filmsCount || 0),
     seriesCount: Number(filmRow?.seriesCount || 0),
     animesCount: Number(filmRow?.animesCount || 0),
+    zeroLecteursCount: Number(filmRow?.zeroLecteursCount || 0),
+    animesZeroLecteursCount: Number(filmRow?.animesZeroLecteursCount || 0),
+    emptySitemapAnimesCount: Number(emptySitemapRow?.cnt || 0),
     totalLecteurs: Number(lecteurRow?.totalLecteurs || 0),
     hdCount: Number(lecteurRow?.hdCount || 0),
     providersCount: Number(lecteurRow?.providersCount || 0),
@@ -808,12 +830,230 @@ export function getUrlsForExtraction(
   ) as Array<{ url: string; lastmod: string | null }>;
 }
 
+// --- Zero-Lecteur Detection & Re-analysis Queries ---
+function buildEmptySitemapCondition(mediaType: 'anime' | 'all'): string {
+  const scopeFilter =
+    mediaType === 'anime'
+      ? `AND (
+           lower(s.url) LIKE '%/anime%'
+           OR lower(s.url) LIKE '%vostfr%'
+           OR lower(s.url) LIKE '%-vf%'
+           OR (
+             lower(s.url) NOT LIKE '%/film%'
+             AND lower(s.url) NOT LIKE '%/movie%'
+             AND lower(s.url) NOT LIKE '%/serie%'
+           )
+         )`
+      : '';
+  return `
+    s.scan_status IN ('empty', 'error')
+    ${scopeFilter}
+    AND NOT EXISTS (
+      SELECT 1 FROM films f
+      WHERE f.url_source IN (s.url, rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+    )
+  `;
+}
+
+export function getZeroLecteursSummary(options: {
+  mediaType?: 'anime' | 'all';
+  includeEmptySitemap?: boolean;
+  limit?: number;
+} = {}): ZeroLecteursSummary {
+  const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
+  const includeEmptySitemap = options.includeEmptySitemap !== false;
+  const limit = Math.min(100, Math.max(1, options.limit ?? 50));
+  const filmScopeWhere = mediaType === 'anime' ? `f.media_type = 'anime'` : '1 = 1';
+
+  const countsRow = db
+    .prepare(
+      `
+      SELECT
+        SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id) THEN 1 ELSE 0 END) AS zeroCount,
+        SUM(CASE WHEN EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id) THEN 1 ELSE 0 END) AS withLecteursCount
+      FROM films f
+      WHERE ${filmScopeWhere}
+    `
+    )
+    .get() as { zeroCount?: number; withLecteursCount?: number };
+
+  const seriesRow = db
+    .prepare(
+      `
+      SELECT COUNT(*) AS cnt FROM (
+        SELECT COALESCE(NULLIF(trim(f.titre_serie), ''), f.titre) AS grp
+        FROM films f
+        WHERE ${filmScopeWhere}
+        GROUP BY grp
+        HAVING MAX(CASE WHEN EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id) THEN 1 ELSE 0 END) = 0
+      )
+    `
+    )
+    .get() as { cnt?: number };
+
+  const emptySitemapWhere = buildEmptySitemapCondition(mediaType);
+  const emptySitemapCount = includeEmptySitemap
+    ? Number(
+        (
+          db
+            .prepare(`SELECT COUNT(*) AS cnt FROM sitemap_entries s WHERE ${emptySitemapWhere}`)
+            .get() as { cnt?: number }
+        )?.cnt || 0
+      )
+    : 0;
+
+  const filmSamples = db
+    .prepare(
+      `
+      SELECT f.id, f.media_type, f.titre, f.titre_serie, f.code_episode, f.url_source
+      FROM films f
+      WHERE ${filmScopeWhere}
+        AND NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id)
+      ORDER BY f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.id DESC
+      LIMIT ?
+    `
+    )
+    .all(limit) as Array<{
+      id: number;
+      media_type: MediaType;
+      titre: string;
+      titre_serie: string;
+      code_episode: string;
+      url_source: string;
+    }>;
+
+  const samples: ZeroLecteursSampleItem[] = filmSamples.map((r) => ({
+    id: r.id,
+    media_type: r.media_type,
+    titre: r.titre,
+    titre_serie: r.titre_serie,
+    code_episode: r.code_episode,
+    url_source: r.url_source,
+    source: 'films',
+  }));
+
+  if (includeEmptySitemap && samples.length < limit) {
+    const remaining = limit - samples.length;
+    const smSamples = db
+      .prepare(
+        `
+        SELECT s.url
+        FROM sitemap_entries s
+        WHERE ${emptySitemapWhere}
+        ORDER BY
+          CASE WHEN length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5 THEN 0 ELSE 1 END ASC,
+          s.discovered_at DESC
+        LIMIT ?
+      `
+      )
+      .all(remaining) as Array<{ url: string }>;
+
+    for (const row of smSamples) {
+      const cleanSeg = row.url.replace(/\/+$/, '').split('/').pop() || row.url;
+      samples.push({
+        id: null,
+        media_type: mediaType === 'anime' ? 'anime' : 'film',
+        titre: cleanSeg.replace(/[-_]+/g, ' '),
+        titre_serie: cleanSeg.replace(/[-_]+/g, ' '),
+        code_episode: '',
+        url_source: row.url,
+        source: 'sitemap',
+      });
+    }
+  }
+
+  const zeroLecteursFilmsCount = Number(countsRow?.zeroCount || 0);
+
+  return {
+    mediaType,
+    zeroLecteursFilmsCount,
+    zeroLecteursSeriesCount: Number(seriesRow?.cnt || 0),
+    emptySitemapCount,
+    withLecteursIgnoredCount: Number(countsRow?.withLecteursCount || 0),
+    remoteZeroLecteursCount: null,
+    totalCandidates: zeroLecteursFilmsCount + emptySitemapCount,
+    samples,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
+export function getZeroLecteursTargetUrls(options: {
+  mediaType?: 'anime' | 'all';
+  includeEmptySitemap?: boolean;
+  limit?: number;
+} = {}): Array<{ url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> {
+  const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
+  const includeEmptySitemap = options.includeEmptySitemap !== false;
+  const limit = Math.min(5000, Math.max(1, options.limit ?? 1000));
+  const filmScopeWhere = mediaType === 'anime' ? `f.media_type = 'anime'` : '1 = 1';
+
+  const result: Array<{ url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> = [];
+  const seenKeys = new Set<string>();
+
+  const filmRows = db
+    .prepare(
+      `
+      SELECT f.url_source, f.lastmod, f.titre
+      FROM films f
+      WHERE ${filmScopeWhere}
+        AND NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id)
+      ORDER BY f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.id ASC
+      LIMIT ?
+    `
+    )
+    .all(limit) as Array<{ url_source: string; lastmod: string | null; titre: string }>;
+
+  for (const r of filmRows) {
+    const clean = (r.url_source || '').trim();
+    if (!clean) continue;
+    const key = clean.replace(/\/+$/, '');
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    result.push({ url: clean, lastmod: r.lastmod, source: 'films', titre: r.titre });
+  }
+
+  if (includeEmptySitemap && result.length < limit) {
+    const remaining = limit - result.length;
+    const emptySitemapWhere = buildEmptySitemapCondition(mediaType);
+    const smRows = db
+      .prepare(
+        `
+        SELECT s.url, s.lastmod
+        FROM sitemap_entries s
+        WHERE ${emptySitemapWhere}
+          AND NOT EXISTS (
+            SELECT 1 FROM films f2
+            JOIN lecteurs l2 ON l2.film_id = f2.id
+            WHERE f2.url_source IN (s.url, rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
+          )
+        ORDER BY
+          CASE WHEN length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5 THEN 0 ELSE 1 END ASC,
+          s.discovered_at ASC
+        LIMIT ?
+      `
+      )
+      .all(remaining) as Array<{ url: string; lastmod: string | null }>;
+
+    for (const r of smRows) {
+      const clean = (r.url || '').trim();
+      if (!clean) continue;
+      const key = clean.replace(/\/+$/, '');
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      result.push({ url: clean, lastmod: r.lastmod, source: 'sitemap' });
+    }
+  }
+
+  return result;
+}
+
 // --- Catalogue Queries (100 / page server-side) ---
 export interface CatalogQueryParams {
   mode: 'fiches' | 'liens';
   search?: string;
   mediaType?: string;
   langue?: string;
+  lecteursFilter?: 'all' | 'zero' | 'with_lecteurs';
   page?: number;
   pageSize?: number;
 }
@@ -900,6 +1140,11 @@ export function queryCatalogue(params: CatalogQueryParams): {
   if (langue) {
     where.push(`EXISTS (SELECT 1 FROM lecteurs l2 WHERE l2.film_id = f.id AND l2.langue = ?)`);
     args.push(langue);
+  }
+  if (params.lecteursFilter === 'zero') {
+    where.push(`NOT EXISTS (SELECT 1 FROM lecteurs l3 WHERE l3.film_id = f.id)`);
+  } else if (params.lecteursFilter === 'with_lecteurs') {
+    where.push(`EXISTS (SELECT 1 FROM lecteurs l3 WHERE l3.film_id = f.id)`);
   }
 
   const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';

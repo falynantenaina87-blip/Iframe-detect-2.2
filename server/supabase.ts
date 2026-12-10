@@ -1,4 +1,4 @@
-import type { FilmRecord, LecteurRecord, SitemapEntry, SupabaseStatusSummary } from './types.ts';
+import type { FilmRecord, LecteurRecord, MediaType, SitemapEntry, SupabaseStatusSummary, ZeroLecteursSampleItem } from './types.ts';
 import {
   db,
   getLocalCounts,
@@ -378,6 +378,267 @@ export async function fetchExistingFilmUrlsInSupabase(urls: string[]): Promise<S
 
   await Promise.all(Array.from({ length: Math.min(4, Math.max(1, slices.length)) }, () => worker()));
   return existingInputUrls;
+}
+
+/**
+ * Checks in small REST batches whether candidate URLs already exist in Supabase `films`
+ * AND actually have at least 1 row in `lecteurs`. URLs with 0 lecteurs are NOT skipped.
+ */
+export async function fetchExistingFilmUrlsWithLecteursInSupabase(urls: string[]): Promise<Set<string>> {
+  const withLecteursUrls = new Set<string>();
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured || urls.length === 0) return withLecteursUrls;
+
+  const variantToInputs = new Map<string, string[]>();
+  const uniqueVariants: string[] = [];
+  for (const raw of urls) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const noSlash = trimmed.replace(/\/+$/, '');
+    const variants = Array.from(new Set([trimmed, noSlash, `${noSlash}/`]));
+    for (const v of variants) {
+      const list = variantToInputs.get(v);
+      if (list) {
+        if (!list.includes(raw)) list.push(raw);
+      } else {
+        variantToInputs.set(v, [raw]);
+        uniqueVariants.push(v);
+      }
+    }
+  }
+
+  const slices: string[][] = [];
+  for (let i = 0; i < uniqueVariants.length; i += 30) {
+    slices.push(uniqueVariants.slice(i, i + 30));
+  }
+
+  let supportsEmbeddedLimit = true;
+  let supportsEmbeddedLecteurs = true;
+  let sliceIdx = 0;
+
+  const worker = async () => {
+    while (sliceIdx < slices.length) {
+      const slice = slices[sliceIdx++];
+      const inList = buildPostgrestInList(slice);
+      try {
+        if (supportsEmbeddedLecteurs) {
+          const limitParam = supportsEmbeddedLimit ? '&lecteurs.limit=1' : '';
+          const endpoint = `${cfg.url}/rest/v1/films?select=id,url_source,lecteurs(id)${limitParam}&url_source=in.(${encodeURIComponent(inList)})`;
+          let res = await fetch(endpoint, {
+            headers: getHeaders(cfg.key),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (res.status === 400 && supportsEmbeddedLimit) {
+            supportsEmbeddedLimit = false;
+            res = await fetch(
+              `${cfg.url}/rest/v1/films?select=id,url_source,lecteurs(id)&url_source=in.(${encodeURIComponent(inList)})`,
+              { headers: getHeaders(cfg.key), signal: AbortSignal.timeout(10000) }
+            );
+          }
+          if (res.status === 400) {
+            supportsEmbeddedLecteurs = false;
+          } else if (res.ok) {
+            const rows = (await res.json()) as Array<{
+              id?: number;
+              url_source?: string;
+              lecteurs?: Array<{ id?: number }>;
+            }>;
+            if (Array.isArray(rows)) {
+              const rowsNeedingFallback: Array<{ id: number; url_source: string }> = [];
+              for (const r of rows) {
+                if (!r?.url_source) continue;
+                if (Array.isArray(r.lecteurs)) {
+                  if (r.lecteurs.length > 0) {
+                    for (const inp of variantToInputs.get(r.url_source) || []) {
+                      withLecteursUrls.add(inp);
+                    }
+                  }
+                } else if (Number.isFinite(Number(r.id))) {
+                  rowsNeedingFallback.push({ id: Number(r.id), url_source: r.url_source });
+                }
+              }
+              if (rowsNeedingFallback.length > 0) {
+                const filmIdToUrl = new Map(rowsNeedingFallback.map((x) => [x.id, x.url_source]));
+                const lMap = await fetchRemoteLecteursByFilmIds(cfg, Array.from(filmIdToUrl.keys()));
+                for (const key of lMap.keys()) {
+                  const fId = Number(key.split('::')[0]);
+                  const urlSrc = filmIdToUrl.get(fId);
+                  if (!urlSrc) continue;
+                  for (const inp of variantToInputs.get(urlSrc) || []) {
+                    withLecteursUrls.add(inp);
+                  }
+                }
+              }
+            }
+            continue;
+          }
+        }
+
+        // Fallback two-step lookup: films -> lecteurs
+        const fRes = await fetch(
+          `${cfg.url}/rest/v1/films?select=id,url_source&url_source=in.(${encodeURIComponent(inList)})`,
+          { headers: getHeaders(cfg.key), signal: AbortSignal.timeout(10000) }
+        );
+        if (!fRes.ok) continue;
+        const fRows = (await fRes.json()) as Array<{ id?: number; url_source?: string }>;
+        if (!Array.isArray(fRows) || fRows.length === 0) continue;
+        const filmIdToUrl = new Map<number, string>();
+        for (const r of fRows) {
+          if (r?.url_source && Number.isFinite(Number(r.id))) {
+            filmIdToUrl.set(Number(r.id), r.url_source);
+          }
+        }
+        if (filmIdToUrl.size === 0) continue;
+        const lMap = await fetchRemoteLecteursByFilmIds(cfg, Array.from(filmIdToUrl.keys()));
+        for (const key of lMap.keys()) {
+          const fId = Number(key.split('::')[0]);
+          const urlSrc = filmIdToUrl.get(fId);
+          if (!urlSrc) continue;
+          for (const inp of variantToInputs.get(urlSrc) || []) {
+            withLecteursUrls.add(inp);
+          }
+        }
+      } catch {
+        // Non-fatal: fall back to local SQLite check
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, Math.max(1, slices.length)) }, () => worker()));
+  return withLecteursUrls;
+}
+
+/**
+ * Bounded keyset-cursor scan of Supabase `films` to find records with 0 `lecteurs`
+ * while keeping RAM tiny (only checking `lecteurs(id)` with limit=1 per film).
+ */
+export async function fetchRemoteZeroLecteurFilms(options: {
+  mediaType?: 'anime' | 'all';
+  limit?: number;
+  maxScan?: number;
+} = {}): Promise<{
+  zeroFilms: ZeroLecteursSampleItem[];
+  withLecteursCount: number;
+  totalScanned: number;
+}> {
+  const cfg = getSupabaseConfig();
+  if (!cfg.configured) {
+    return { zeroFilms: [], withLecteursCount: 0, totalScanned: 0 };
+  }
+
+  const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
+  const limit = Math.min(2500, Math.max(1, options.limit ?? 1000));
+  const maxScan = Math.min(30000, Math.max(200, options.maxScan ?? 15000));
+  const zeroFilms: ZeroLecteursSampleItem[] = [];
+  let withLecteursCount = 0;
+  let totalScanned = 0;
+  let lastId = 0;
+  let supportsEmbeddedLimit = true;
+  let supportsEmbeddedLecteurs = true;
+  const typeFilter = mediaType === 'anime' ? '&media_type=eq.anime' : '';
+
+  while (totalScanned < maxScan && zeroFilms.length < limit) {
+    if (maybeRunGcAndCheckCircuitBreaker()) break;
+
+    if (supportsEmbeddedLecteurs) {
+      const limitParam = supportsEmbeddedLimit ? '&lecteurs.limit=1' : '';
+      const endpoint = `${cfg.url}/rest/v1/films?select=id,media_type,titre,titre_serie,code_episode,url_source,lecteurs(id)${limitParam}${typeFilter}&id=gt.${lastId}&order=id.asc&limit=200`;
+      let res = await fetchSupabaseWithRetry(endpoint, { method: 'GET', headers: getHeaders(cfg.key) });
+      if (res.status === 400 && supportsEmbeddedLimit) {
+        supportsEmbeddedLimit = false;
+        res = await fetchSupabaseWithRetry(
+          `${cfg.url}/rest/v1/films?select=id,media_type,titre,titre_serie,code_episode,url_source,lecteurs(id)${typeFilter}&id=gt.${lastId}&order=id.asc&limit=200`,
+          { method: 'GET', headers: getHeaders(cfg.key) }
+        );
+      }
+      if (res.status === 400) {
+        supportsEmbeddedLecteurs = false;
+      } else if (res.ok) {
+        const rows = (await res.json()) as Array<{
+          id?: number;
+          media_type?: MediaType;
+          titre?: string;
+          titre_serie?: string;
+          code_episode?: string;
+          url_source?: string;
+          lecteurs?: Array<{ id?: number }>;
+        }>;
+        if (!Array.isArray(rows) || rows.length === 0) break;
+        lastId = Number(rows[rows.length - 1].id || lastId);
+        totalScanned += rows.length;
+        for (const r of rows) {
+          if (!r?.url_source || !Number.isFinite(Number(r.id))) continue;
+          if (Array.isArray(r.lecteurs)) {
+            if (r.lecteurs.length === 0) {
+              if (zeroFilms.length < limit) {
+                zeroFilms.push({
+                  id: Number(r.id),
+                  media_type: r.media_type || 'anime',
+                  titre: String(r.titre || ''),
+                  titre_serie: String(r.titre_serie || ''),
+                  code_episode: String(r.code_episode || ''),
+                  url_source: r.url_source,
+                  source: 'supabase',
+                });
+              }
+            } else {
+              withLecteursCount++;
+            }
+          }
+        }
+        if (rows.length < 200) break;
+        await yieldEventLoop();
+        continue;
+      } else {
+        break;
+      }
+    }
+
+    // Fallback two-step page scan
+    const fRes = await fetchSupabaseWithRetry(
+      `${cfg.url}/rest/v1/films?select=id,media_type,titre,titre_serie,code_episode,url_source${typeFilter}&id=gt.${lastId}&order=id.asc&limit=150`,
+      { method: 'GET', headers: getHeaders(cfg.key) }
+    );
+    if (!fRes.ok) break;
+    const fRows = (await fRes.json()) as Array<{
+      id?: number;
+      media_type?: MediaType;
+      titre?: string;
+      titre_serie?: string;
+      code_episode?: string;
+      url_source?: string;
+    }>;
+    if (!Array.isArray(fRows) || fRows.length === 0) break;
+    lastId = Number(fRows[fRows.length - 1].id || lastId);
+    totalScanned += fRows.length;
+    const ids = fRows.map((r) => Number(r.id)).filter((id) => Number.isFinite(id) && id > 0);
+    const lMap = await fetchRemoteLecteursByFilmIds(cfg, ids);
+    const filmIdsWithLecteurs = new Set<number>();
+    for (const key of lMap.keys()) {
+      filmIdsWithLecteurs.add(Number(key.split('::')[0]));
+    }
+    for (const r of fRows) {
+      if (!r?.url_source || !Number.isFinite(Number(r.id))) continue;
+      const fid = Number(r.id);
+      if (filmIdsWithLecteurs.has(fid)) {
+        withLecteursCount++;
+      } else if (zeroFilms.length < limit) {
+        zeroFilms.push({
+          id: fid,
+          media_type: r.media_type || 'anime',
+          titre: String(r.titre || ''),
+          titre_serie: String(r.titre_serie || ''),
+          code_episode: String(r.code_episode || ''),
+          url_source: r.url_source,
+          source: 'supabase',
+        });
+      }
+    }
+    if (fRows.length < 150) break;
+    await yieldEventLoop();
+  }
+
+  return { zeroFilms, withLecteursCount, totalScanned };
 }
 
 const SUPABASE_FETCH_TIMEOUT_MS = 30000;

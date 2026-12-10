@@ -288,6 +288,38 @@ test('extractPlayersFromHtml ignores YouTube trailers and extracts multi-host se
   );
 });
 
+test('extractPlayersFromHtml extracts video/source, anchor host switchers, DooPlay targets, and base64 JSON', () => {
+  const b64Json = Buffer.from(
+    JSON.stringify([{ server: 'Vidmoly', lang: 'VOSTFR', quality: '1080p', url: 'https://vidmoly.example/embed-b64.html' }])
+  ).toString('base64');
+
+  const html = `<!doctype html><html><head><title>Naruto Shippuden - 01 VOSTFR</title></head><body>
+    <div class="host-links">
+      <a href="?host=LECTEUR+ALT">LECTEUR ALT</a>
+    </div>
+    <ul>
+      <li class="dooplay_player_option" data-post="555" data-nume="1" data-type="tv">Serveur 1</li>
+      <li class="dooplay_player_option" data-post="555" data-nume="trailer" data-type="tv">Trailer</li>
+    </ul>
+    <video><source src="https://cdn.example.net/episodes/naruto-01.mp4" res="720p"></video>
+    <button data-player="https://sendvid.example.net/embed/n01" data-lang="VF">Sendvid</button>
+    <script>
+      var encoded = atob("${b64Json}");
+    </script>
+  </body></html>`;
+
+  const res = extractPlayersFromHtml(html, 'https://source1.test/anime/naruto-shippuden/episode-01/');
+  const urls = res.lecteurs.map((l) => l.url_iframe);
+  assert.equal(urls.includes('https://cdn.example.net/episodes/naruto-01.mp4'), true);
+  assert.equal(urls.includes('https://sendvid.example.net/embed/n01'), true);
+  assert.equal(urls.includes('https://vidmoly.example/embed-b64.html'), true);
+  assert.equal(
+    (res.hostOptions || []).some((o) => o.paramName === '__url__' && o.value.includes('host=LECTEUR+ALT')),
+    true
+  );
+  assert.deepEqual(res.dooPlayTargets, [{ post: '555', nume: '1', type: 'tv', label: 'Serveur 1' }]);
+});
+
 test('filterSitemapEntries preserves episodes whose slug starts with about/page/tag and normalizes French anime episodes cleanly', () => {
   const entries = [
     { url: 'https://source1.test/anime/about-the-movement/about-the-movement-01-vostfr/', lastmod: null },
@@ -422,7 +454,7 @@ test('Madara episode & overview pages discover all episodes, all 7 hosts, and di
   ]);
 });
 
-test('post-deployment hydration skips already-indexed animes and trailing-slash variants', async () => {
+test('post-deployment hydration skips already-indexed animes and trailing-slash variants', async (t) => {
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
@@ -644,6 +676,93 @@ test('post-deployment hydration skips already-indexed animes and trailing-slash 
     const rrUrls = dbMod.findAnimeUrlsInLocalDb('Red River');
     assert.equal(rrUrls.includes('https://source1.test/anime/red-river/red-river-01-vostfr/'), true);
     assert.equal(rrUrls.includes('https://source1.test/anime/red-river/red-river-03-vostfr/'), true);
+
+    await t.test('zero-lecteur detection, lecteursFilter, and Supabase skip-with-lecteurs', async () => {
+      // Insert an anime with 0 lecteurs + an empty sitemap anime entry
+      dbMod.upsertFilmAndLecteurs({
+        media_type: 'anime',
+        titre: 'Bleach Episode 1',
+        titre_serie: 'Bleach',
+        saison: 1,
+        episode: 1,
+        code_episode: 'S01E01',
+        annee: 2004,
+        slug: 'bleach-s01e01',
+        cle_tri: 'bleach#S01E01',
+        tmdb_id: null,
+        url_source: 'https://source1.test/anime/bleach/bleach-01-vostfr/',
+        lastmod: '2026-12-03',
+        lecteurs: [],
+      });
+      dbMod.insertSitemapEntriesBatch([
+        { url: 'https://source1.test/anime/bleach/bleach-02-vostfr/', lastmod: '2026-12-03' },
+      ]);
+      dbMod.markSitemapEntryScanned('https://source1.test/anime/bleach/bleach-02-vostfr/', 'empty');
+
+      const stats = dbMod.getStatsSummary(true);
+      assert.equal(stats.animesZeroLecteursCount, 1);
+      assert.equal(stats.zeroLecteursCount, 1);
+      assert.equal(stats.emptySitemapAnimesCount, 1);
+
+      const summary = dbMod.getZeroLecteursSummary({ mediaType: 'anime', includeEmptySitemap: true, limit: 20 });
+      assert.equal(summary.zeroLecteursFilmsCount, 1);
+      assert.equal(summary.emptySitemapCount, 1);
+      assert.equal(summary.withLecteursIgnoredCount, 2); // Red River ep 01 & ep 02 both have lecteurs
+      assert.equal(summary.zeroLecteursSeriesCount, 1); // Bleach has 0 lecteurs across all episodes
+
+      const targetUrls = dbMod.getZeroLecteursTargetUrls({ mediaType: 'anime', includeEmptySitemap: true, limit: 50 });
+      const urlsOnly = targetUrls.map((u) => u.url);
+      assert.equal(urlsOnly.includes('https://source1.test/anime/bleach/bleach-01-vostfr/'), true);
+      assert.equal(urlsOnly.includes('https://source1.test/anime/bleach/bleach-02-vostfr/'), true);
+      // Entries that already have lecteurs MUST be excluded
+      assert.equal(urlsOnly.includes('https://source1.test/anime/red-river/red-river-01-vostfr/'), false);
+      assert.equal(urlsOnly.includes('https://source1.test/anime/red-river/red-river-02-vostfr/'), false);
+
+      // Verify Catalogue lecteursFilter: 'zero' vs 'with_lecteurs'
+      const zeroCat = dbMod.queryCatalogue({ mode: 'fiches', mediaType: 'anime', lecteursFilter: 'zero' });
+      assert.equal(zeroCat.total, 1);
+      assert.equal((zeroCat.items[0] as { url_source: string }).url_source, 'https://source1.test/anime/bleach/bleach-01-vostfr/');
+
+      const equippedCat = dbMod.queryCatalogue({ mode: 'fiches', mediaType: 'anime', lecteursFilter: 'with_lecteurs' });
+      assert.equal(equippedCat.total, 2);
+
+      // Verify fetchExistingFilmUrlsWithLecteursInSupabase skips ONLY films that actually have lecteurs
+      process.env.SUPABASE_URL = 'https://mock-project.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+      const origFetch2 = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+        if (u.pathname === '/rest/v1/films') {
+          return new Response(
+            JSON.stringify([
+              { id: 1, media_type: 'anime', titre: 'With Player', titre_serie: 'With', code_episode: 'S01E01', url_source: 'https://source1.test/anime/with-player/', lecteurs: [{ id: 10 }] },
+              { id: 2, media_type: 'anime', titre: 'Zero Player', titre_serie: 'Zero', code_episode: 'S01E01', url_source: 'https://source1.test/anime/zero-player/', lecteurs: [] },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response('[]', { status: 200 });
+      }) as typeof fetch;
+
+      try {
+        const supaMod = await import('./supabase.ts');
+        const withLecteursSet = await supaMod.fetchExistingFilmUrlsWithLecteursInSupabase([
+          'https://source1.test/anime/with-player/',
+          'https://source1.test/anime/zero-player/',
+        ]);
+        assert.equal(withLecteursSet.has('https://source1.test/anime/with-player/'), true);
+        assert.equal(withLecteursSet.has('https://source1.test/anime/zero-player/'), false);
+
+        const remoteZero = await supaMod.fetchRemoteZeroLecteurFilms({ mediaType: 'anime', limit: 50 });
+        assert.equal(remoteZero.zeroFilms.length, 1);
+        assert.equal(remoteZero.zeroFilms[0].url_source, 'https://source1.test/anime/zero-player/');
+        assert.equal(remoteZero.withLecteursCount, 1);
+      } finally {
+        globalThis.fetch = origFetch2;
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      }
+    });
 
     dbMod.db.close();
   } finally {

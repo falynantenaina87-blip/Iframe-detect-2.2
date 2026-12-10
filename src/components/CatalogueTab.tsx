@@ -19,6 +19,7 @@ export function CatalogueTab({ hydrating }: CatalogueTabProps) {
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [mediaType, setMediaType] = useState('all');
   const [langue, setLangue] = useState('all');
+  const [lecteursFilter, setLecteursFilter] = useState<'all' | 'zero' | 'with_lecteurs'>('all');
   const [page, setPage] = useState(1);
 
   const [loading, setLoading] = useState(true);
@@ -49,6 +50,7 @@ export function CatalogueTab({ hydrating }: CatalogueTabProps) {
       if (debouncedSearch) params.set('search', debouncedSearch);
       if (mediaType !== 'all') params.set('mediaType', mediaType);
       if (langue !== 'all') params.set('langue', langue);
+      if (mode === 'fiches' && lecteursFilter !== 'all') params.set('lecteursFilter', lecteursFilter);
 
       const res = await fetch(`/api/catalog?${params.toString()}`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -61,7 +63,7 @@ export function CatalogueTab({ hydrating }: CatalogueTabProps) {
     } finally {
       setLoading(false);
     }
-  }, [hydrating, mode, page, debouncedSearch, mediaType, langue]);
+  }, [hydrating, mode, page, debouncedSearch, mediaType, langue, lecteursFilter]);
 
   useEffect(() => {
     void fetchCatalogue();
@@ -169,6 +171,29 @@ export function CatalogueTab({ hydrating }: CatalogueTabProps) {
               <option value="Inconnue">Inconnue</option>
             </select>
           </div>
+
+          <div>
+            <label htmlFor="filter-lecteurs" className="sr-only">
+              Filtrer par lecteurs
+            </label>
+            <select
+              id="filter-lecteurs"
+              value={lecteursFilter}
+              onChange={(e) => {
+                const next = e.target.value as 'all' | 'zero' | 'with_lecteurs';
+                setLecteursFilter(next);
+                if (next === 'zero' && mode === 'liens') {
+                  setMode('fiches');
+                }
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-1.5 text-xs text-slate-200 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="all">Tous lecteurs</option>
+              <option value="zero">0 lecteur uniquement</option>
+              <option value="with_lecteurs">Avec lecteurs</option>
+            </select>
+          </div>
         </div>
 
         {/* Streaming Exports */}
@@ -255,7 +280,13 @@ export function CatalogueTab({ hydrating }: CatalogueTabProps) {
 
                     <div className="flex items-center gap-4 shrink-0 text-xs tabular-nums">
                       <span className="text-slate-300">
-                        <span className="font-mono text-emerald-400">{film.lecteurs.length}</span>{' '}
+                        <span
+                          className={`font-mono ${
+                            film.lecteurs.length === 0 ? 'text-amber-400' : 'text-emerald-400'
+                          }`}
+                        >
+                          {film.lecteurs.length}
+                        </span>{' '}
                         lecteur{film.lecteurs.length > 1 ? 's' : ''}
                       </span>
                       <ChevronDown

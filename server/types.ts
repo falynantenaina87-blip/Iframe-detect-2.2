@@ -98,7 +98,7 @@ export interface LogEntry {
   message: string;
 }
 
-export type ActiveRobotName = 'idle' | 'sitemap' | 'extractor' | 'health' | 'quality' | 'autopilot' | 'sync';
+export type ActiveRobotName = 'idle' | 'sitemap' | 'extractor' | 'zero_lecteurs' | 'health' | 'quality' | 'autopilot' | 'sync';
 
 export interface RobotRuntimeStatus {
   running: boolean;
@@ -133,12 +133,37 @@ export interface StatsSummary {
   filmsCount: number;
   seriesCount: number;
   animesCount: number;
+  zeroLecteursCount: number;
+  animesZeroLecteursCount: number;
+  emptySitemapAnimesCount: number;
   totalLecteurs: number;
   hdCount: number;
   providersCount: number;
   sitemapCount: number;
   pendingUrlsCount: number;
   cachedAt: string;
+}
+
+export interface ZeroLecteursSampleItem {
+  id: number | null;
+  media_type: MediaType;
+  titre: string;
+  titre_serie: string;
+  code_episode: string;
+  url_source: string;
+  source: 'films' | 'sitemap' | 'supabase';
+}
+
+export interface ZeroLecteursSummary {
+  mediaType: 'anime' | 'all';
+  zeroLecteursFilmsCount: number;
+  zeroLecteursSeriesCount: number;
+  emptySitemapCount: number;
+  withLecteursIgnoredCount: number;
+  remoteZeroLecteursCount: number | null;
+  totalCandidates: number;
+  samples: ZeroLecteursSampleItem[];
+  checkedAt: string;
 }
 
 export interface SupabaseStatusSummary {
@@ -193,4 +218,5 @@ export interface ExtractedMediaResult {
   totalHostOptionsCount?: number;
   discoveredEpisodeUrls?: string[];
   madaraMangaId?: string | null;
+  dooPlayTargets?: Array<{ post: string; nume: string; type: string; label: string }>;
 }

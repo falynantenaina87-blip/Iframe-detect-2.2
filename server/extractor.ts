@@ -197,7 +197,7 @@ const TRAILER_CONTEXT_RE = /\b(trailer|bande[-_\s]?annonce|teaser|promo|preview)
 const NON_PLAYER_URL_RE =
   /\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|otf|json|xml|txt|pdf)(?:[?#]|$)|\/(?:wp-content|wp-includes|wp-admin|wp-json|feed|comments)\b/i;
 const EMBED_LIKE_URL_RE =
-  /\/(?:embed[^/]*|e|v|f|d|s|w|player|video|stream|watch)\/|embed-[a-z0-9_-]+|shell\.php\?videoid=|video_ext\.php/i;
+  /\/(?:embed[^/]*|e|v|f|d|s|w|player|lecteur|video|stream|watch)\/|embed-[a-z0-9_-]+|shell\.php\?videoid=|video_ext\.php/i;
 const IGNORED_SCRIPT_URL_HOSTS_RE =
   /(?:^|\.)(?:jquery\.com|getbootstrap\.com|cdnjs\.cloudflare\.com|cdn\.jsdelivr\.net|unpkg\.com|fonts\.googleapis\.com|fonts\.gstatic\.com|ajax\.googleapis\.com|google\.com|gstatic\.com|w3\.org|schema\.org|wordpress\.org|gravatar\.com|twitter\.com|x\.com|instagram\.com|tiktok\.com|discord\.gg|discord\.com|t\.me)$/i;
 
@@ -208,8 +208,19 @@ function decodeBase64Safe(raw: string): string | null {
   }
   try {
     const normalizedB64 = cleaned.replace(/-/g, '+').replace(/_/g, '/');
-    const decoded = Buffer.from(normalizedB64, 'base64').toString('utf8');
-    if (/^https?:\/\/[^\s"'<>]+$/i.test(decoded.trim()) || /<iframe\b/i.test(decoded)) {
+    let decoded = Buffer.from(normalizedB64, 'base64').toString('utf8').trim();
+    if (/^https?%3A%2F%2F/i.test(decoded) || /^%2F%2F/i.test(decoded)) {
+      try {
+        decoded = decodeURIComponent(decoded);
+      } catch {
+        // Keep raw decoded string if malformed percent encoding
+      }
+    }
+    if (
+      /^(?:https?:)?\/\/[^\s"'<>]+$/i.test(decoded) ||
+      /<iframe\b/i.test(decoded) ||
+      (/^[\[{]/.test(decoded) && /https?:\/\//i.test(decoded))
+    ) {
       return decoded;
     }
     return null;
@@ -656,6 +667,21 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
         });
         return;
       }
+      if (/^[\[{]/.test(decodedB64.trim())) {
+        for (const item of tryParseJsonArrayOrObject(decodedB64)) {
+          if (typeof item === 'string') pushCandidate(item, serverHint, langHint, qualHint);
+          else if (item && typeof item === 'object') {
+            const obj = item as Record<string, unknown>;
+            pushCandidate(
+              (obj.url || obj.src || obj.iframe || obj.embed || obj.link) as string | undefined,
+              (obj.server || obj.host || obj.name || obj.label || serverHint) as string | undefined,
+              (obj.lang || obj.langue || langHint) as string | undefined,
+              (obj.quality || obj.qualite || qualHint) as string | undefined
+            );
+          }
+        }
+        return;
+      }
       rawUrl = decodedB64.trim();
     }
 
@@ -663,11 +689,16 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     if (!resolved) return;
     if (NON_PLAYER_URL_RE.test(resolved)) return;
 
-    // Skip links pointing back to regular navigation pages on the same source host unless explicitly an embed/player route
+    // Skip links pointing back to regular navigation or host-switcher pages on the same source host unless explicitly an embed/player route
     try {
-      const targetHost = new URL(resolved).hostname.toLowerCase();
-      if (targetHost === pageHost && !/embed|player|resolve|ajax/i.test(resolved)) {
-        return;
+      const targetParsed = new URL(resolved);
+      const targetHost = targetParsed.hostname.toLowerCase();
+      if (targetHost === pageHost) {
+        const isQuerySwitcher = /[?&](?:host|server|lecteur|player)=/i.test(targetParsed.search);
+        const isEmbedPath = /embed|player|lecteur|resolve|ajax/i.test(targetParsed.pathname);
+        if (isQuerySwitcher || !isEmbedPath) {
+          return;
+        }
       }
     } catch {
       return;
@@ -731,9 +762,54 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     }
   });
 
+  // 2b. Direct HTML5 <video> / <source> streams (when page serves direct mp4/m3u8 without iframe)
+  $('video').each((_, el) => {
+    const $v = $(el);
+    const trailerAttr = `${$v.attr('id') || ''} ${$v.attr('class') || ''} ${
+      $v.closest('[id*="trailer" i], [class*="trailer" i], [class*="bande-annonce" i]').attr('class') || ''
+    }`;
+    if (TRAILER_CONTEXT_RE.test(trailerAttr) && !$v.closest('.reading-content, .player-wrap, .video-container').length) {
+      return;
+    }
+    const directSrc = $v.attr('src') || $v.attr('data-src');
+    if (directSrc) {
+      pushCandidate(directSrc, $v.attr('title') || $v.attr('data-server'), $v.attr('data-lang'), $v.attr('data-quality'));
+    }
+    $v.find('source').each((__, srcEl) => {
+      const $s = $(srcEl);
+      pushCandidate(
+        $s.attr('src') || $s.attr('data-src'),
+        $s.attr('label') || $v.attr('title'),
+        $v.attr('data-lang'),
+        $s.attr('res') || $s.attr('size') || $s.attr('data-quality')
+      );
+    });
+  });
+
   // 3. Player selector buttons / tabs / data attributes (including JSON data-hosts / data-sources)
+  const seenHostSelectKeys = new Set<string>();
+  const dooPlayTargets: Array<{ post: string; nume: string; type: string; label: string }> = [];
+  const seenDooPlayKeys = new Set<string>();
+
+  $('[data-post][data-nume]').each((_, el) => {
+    const $el = $(el);
+    const post = ($el.attr('data-post') || '').trim();
+    const nume = ($el.attr('data-nume') || '').trim();
+    const type = ($el.attr('data-type') || 'tv').trim();
+    if (!post || !nume || nume.toLowerCase() === 'trailer') return;
+    const key = `${post}:${nume}:${type}`;
+    if (seenDooPlayKeys.has(key)) return;
+    seenDooPlayKeys.add(key);
+    dooPlayTargets.push({
+      post,
+      nume,
+      type,
+      label: $el.text().replace(/\s+/g, ' ').trim() || `Lecteur ${nume}`,
+    });
+  });
+
   $(
-    '[data-src]:not(iframe):not(img):not(script), [data-url], [data-embed], [data-iframe], [data-link], [data-player-url], [data-hosts], [data-sources], [data-video], [data-content], .player-option, .server-item, .host-option'
+    '[data-src]:not(iframe):not(img):not(script):not(video):not(source), [data-url], [data-embed], [data-iframe], [data-link], [data-player-url], [data-player], [data-server-url], [data-redirect], [data-href], [data-hosts], [data-sources], [data-video], [data-content], .player-option, .player-tab, .btn-player, .server-item, .host-option'
   ).each((_, el) => {
     const $el = $(el);
     const rawJsonAttr = $el.attr('data-hosts') || $el.attr('data-sources');
@@ -758,27 +834,56 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       pushCandidate(contentAttr, label, label, label);
     }
 
+    const label = $el.attr('data-server') || $el.text().replace(/\s+/g, ' ').trim();
+    const redirectAttr = $el.attr('data-redirect') || $el.attr('data-href');
+    if (redirectAttr && /[?&](?:host|server|lecteur|player)=/i.test(redirectAttr) && !$el.is('option[selected]')) {
+      const resolvedSwitch = resolveSafeUrl(redirectAttr, pageUrl);
+      if (resolvedSwitch && !seenHostSelectKeys.has(resolvedSwitch)) {
+        seenHostSelectKeys.add(resolvedSwitch);
+        hostOptions.push({ paramName: '__url__', value: resolvedSwitch, label: label || 'Lecteur' });
+      }
+    }
+
     const url =
       $el.attr('data-iframe') ||
       $el.attr('data-embed') ||
       $el.attr('data-player-url') ||
+      $el.attr('data-server-url') ||
+      $el.attr('data-player') ||
       $el.attr('data-video') ||
       $el.attr('data-url') ||
       $el.attr('data-src') ||
       $el.attr('data-link');
-    const label = $el.attr('data-server') || $el.text().replace(/\s+/g, ' ').trim();
     const lang = $el.attr('data-lang') || $el.attr('data-language') || label;
     const qual = $el.attr('data-quality') || label;
     pushCandidate(url, label, lang, qual);
   });
 
+  // 3b. Same-host switcher anchor links (?host=..., ?server=..., ?lecteur=...)
+  $('a[href*="host="], a[href*="server="], a[href*="lecteur="]').each((_, el) => {
+    const $a = $(el);
+    const href = ($a.attr('href') || '').trim();
+    const resolvedSwitch = resolveSafeUrl(href, pageUrl);
+    if (!resolvedSwitch) return;
+    try {
+      if (new URL(resolvedSwitch).hostname.toLowerCase() === pageHost && !seenHostSelectKeys.has(resolvedSwitch)) {
+        seenHostSelectKeys.add(resolvedSwitch);
+        const label = $a.text().replace(/\s+/g, ' ').trim() || 'Lecteur';
+        hostOptions.push({ paramName: '__url__', value: resolvedSwitch, label });
+      }
+    } catch {
+      // ignore
+    }
+  });
+
   // 4. Multi-host <select> / <option> selectors (e.g., Madara select.selectpicker.host-select)
-  const seenHostSelectKeys = new Set<string>();
   $('select').each((_, selEl) => {
     const $sel = $(selEl);
     const cls = ($sel.attr('class') || '').toLowerCase();
+    const idAttr = ($sel.attr('id') || '').toLowerCase();
     const nameAttr = ($sel.attr('name') || '').toLowerCase();
-    const isChapterSelect = cls.includes('chapter') || cls.includes('episode') || nameAttr.includes('chapter');
+    const isChapterSelect =
+      cls.includes('chapter') || cls.includes('episode') || nameAttr.includes('chapter') || idAttr.includes('chapter');
     if (isChapterSelect) return;
 
     const $opts = $sel.find('option');
@@ -789,7 +894,9 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
       .get()
       .join(' ');
     const isHostSelector =
-      /host|server|player|lecteur|mirror|source/i.test(`${cls} ${nameAttr} ${optionTexts}`);
+      /host|server|player|lecteur|mirror|source|vidmoly|sibnet|sendvid|voe|moon|stape|streamtape|uqload|filemoon|luluvdo|mixdrop|mytv|dood|netu|streamwish|vidhide|mp4upload/i.test(
+        `${cls} ${idAttr} ${nameAttr} ${optionTexts}`
+      );
     if (!isHostSelector) return;
 
     // Madara often renders the host-select twice (top & bottom). Deduplicate options across clones.
@@ -825,17 +932,24 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
           let isSameHostPage = false;
           if (resolvedOpt && pageHost) {
             try {
-              const oh = new URL(resolvedOpt).hostname.toLowerCase();
-              if (oh === pageHost && !/embed|player|resolve|ajax/i.test(resolvedOpt)) {
+              const ohParsed = new URL(resolvedOpt);
+              const oh = ohParsed.hostname.toLowerCase();
+              if (
+                oh === pageHost &&
+                (/[?&](?:host|server|lecteur|player|t)=/i.test(ohParsed.search) ||
+                  !/embed|player|resolve|ajax/i.test(ohParsed.pathname))
+              ) {
                 isSameHostPage = true;
               }
             } catch {
               isSameHostPage = false;
             }
           }
-          if (isSameHostPage && resolvedOpt && !seenHostSelectKeys.has(resolvedOpt)) {
-            seenHostSelectKeys.add(resolvedOpt);
-            hostOptions.push({ paramName: '__url__', value: resolvedOpt, label: label || attrKey });
+          if (isSameHostPage && resolvedOpt) {
+            if (!$opt.is('[selected]') && !seenHostSelectKeys.has(resolvedOpt)) {
+              seenHostSelectKeys.add(resolvedOpt);
+              hostOptions.push({ paramName: '__url__', value: resolvedOpt, label: label || attrKey });
+            }
           } else {
             pushCandidate(attrVal, label || attrKey, label, label);
           }
@@ -905,7 +1019,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
 
     // 5c. Balanced JS object/array assignments holding player objects or host maps
     const varAssignRe =
-      /(?:thisChapterSources|playerSources|videoSources|lecteurs|embeds|sources|hosts|servers|players|chapterHosts|hostMap|hostsMap|chapter_sources|all_hosts|video_hosts|mirrors)\s*=\s*([\[{])/gi;
+      /(?:thisChapterSources|playerSources|videoSources|streamSources|episodeSources|serverList|playerList|iframeList|videoLinks|lecteurs|embeds|sources|hosts|servers|players|chapterHosts|hostMap|hostsMap|chapter_sources|all_hosts|video_hosts|mirrors)\s*=\s*([\[{])/gi;
     let m: RegExpExecArray | null;
     while ((m = varAssignRe.exec(code)) !== null) {
       const openIdx = m.index + m[0].length - 1;
@@ -981,6 +1095,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     totalHostOptionsCount: totalHostOptionsCount > 0 ? totalHostOptionsCount : undefined,
     discoveredEpisodeUrls,
     madaraMangaId,
+    dooPlayTargets: dooPlayTargets.length > 0 ? dooPlayTargets : undefined,
   };
 }
 

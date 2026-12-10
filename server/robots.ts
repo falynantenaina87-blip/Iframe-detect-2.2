@@ -17,10 +17,11 @@ import {
   getPreflightCandidateUrls,
   getSitemapMetaAll,
   getUrlsForExtraction,
+  getZeroLecteursSummary,
+  getZeroLecteursTargetUrls,
   insertNewDiscoveredSitemapUrls,
   insertSitemapEntriesBatch,
   invalidateStatsCache,
-  isUrlAlreadyInFilms,
   isUrlAlreadyInFilmsWithLecteurs,
   markExistingFilmsAsScanned,
   markSitemapEntriesBatchExtracted,
@@ -56,7 +57,8 @@ import {
   validateExternalUrl,
 } from './normalizer.ts';
 import {
-  fetchExistingFilmUrlsInSupabase,
+  fetchExistingFilmUrlsWithLecteursInSupabase,
+  fetchRemoteZeroLecteurFilms,
   fullSyncLocalToSupabase,
   getRssMb,
   getSupabaseConfig,
@@ -509,6 +511,71 @@ class RobotManager {
         }
       } catch {
         // Ignore AJAX discovery error
+      }
+    }
+
+    // Resolve DooPlay wp-admin/admin-ajax.php player endpoints when static HTML has 0 players
+    if (
+      !isDemoUrl(finalUrl) &&
+      result.lecteurs.length === 0 &&
+      result.dooPlayTargets &&
+      result.dooPlayTargets.length > 0
+    ) {
+      try {
+        const ajaxUrl = `${new URL(finalUrl).origin}/wp-admin/admin-ajax.php`;
+        validateExternalUrl(ajaxUrl);
+        for (const dp of result.dooPlayTargets.slice(0, 10)) {
+          if (this.stopRequested) break;
+          try {
+            const dpRes = await fetch(ajaxUrl, {
+              method: 'POST',
+              headers: {
+                ...this.getSourceHeaders(),
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'XMLHttpRequest',
+                Referer: finalUrl,
+              },
+              body: `action=doo_player_ajax&post=${encodeURIComponent(dp.post)}&nume=${encodeURIComponent(dp.nume)}&type=${encodeURIComponent(dp.type)}`,
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!dpRes.ok) continue;
+            const rawText = await dpRes.text();
+            let candidateHtml = rawText;
+            try {
+              const json = JSON.parse(rawText) as { embed_url?: string; url?: string };
+              const directUrl = (json.embed_url || json.url || '').trim();
+              if (directUrl && /^https?:\/\//i.test(directUrl)) {
+                const provider = normalizeProvider(directUrl, dp.label);
+                result.lecteurs = deduplicatePlayers([
+                  ...result.lecteurs,
+                  {
+                    nom_serveur: normalizeServerName(dp.label, provider, result.lecteurs.length),
+                    fournisseur: provider,
+                    langue: normalizeLanguage(`${dp.label} ${result.titre}`),
+                    qualite: normalizeQuality(`${dp.label} ${directUrl}`),
+                    url_iframe: directUrl,
+                  },
+                ]);
+                continue;
+              }
+              if (directUrl && directUrl.includes('<iframe')) {
+                candidateHtml = directUrl;
+              }
+            } catch {
+              // Not JSON, inspect as HTML fragment
+            }
+            if (candidateHtml.includes('<iframe') || candidateHtml.includes('http')) {
+              const subExtracted = extractPlayersFromHtml(candidateHtml, finalUrl);
+              if (subExtracted.lecteurs.length > 0) {
+                result.lecteurs = deduplicatePlayers([...result.lecteurs, ...subExtracted.lecteurs]);
+              }
+            }
+          } catch {
+            // Try next DooPlay option
+          }
+        }
+      } catch {
+        // Ignore DooPlay AJAX failure
       }
     }
 
@@ -970,7 +1037,7 @@ class RobotManager {
     if (candidates.length === 0 || !getSupabaseConfig().configured) {
       return { remaining: candidates, skippedCount: 0 };
     }
-    const existingSet = await fetchExistingFilmUrlsInSupabase(candidates.map((c) => c.url));
+    const existingSet = await fetchExistingFilmUrlsWithLecteursInSupabase(candidates.map((c) => c.url));
     if (existingSet.size === 0) {
       return { remaining: candidates, skippedCount: 0 };
     }
@@ -1087,7 +1154,7 @@ class RobotManager {
         }
 
         const target = targets[myIdx];
-        if (!forceRescan && isUrlAlreadyInFilms(target.url)) {
+        if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(target.url)) {
           markSitemapEntryScanned(target.url, 'extracted');
           skippedExisting++;
           processed++;
@@ -1110,11 +1177,15 @@ class RobotManager {
               const { remaining } = forceRescan
                 ? { remaining: newlyInserted.map((u) => ({ url: u, lastmod: null })) }
                 : await this.filterOutRemoteExistingUrls(newlyInserted.map((u) => ({ url: u, lastmod: null })));
-              discoveredExtra += remaining.length;
               for (const item of remaining) {
+                if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(item.url)) {
+                  skippedExisting++;
+                  continue;
+                }
                 if (!seenTargetUrls.has(item.url)) {
                   seenTargetUrls.add(item.url);
                   targets.push(item);
+                  discoveredExtra++;
                 }
               }
             }
@@ -1373,6 +1444,10 @@ class RobotManager {
         if (sameSeriesEps.length > 0) {
           insertNewDiscoveredSitemapUrls(sameSeriesEps);
           for (const epUrl of sameSeriesEps) {
+            if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(epUrl)) {
+              skippedExisting++;
+              continue;
+            }
             if (enqueueTarget(epUrl)) discoveredEpisodes++;
           }
         }
@@ -1385,6 +1460,10 @@ class RobotManager {
             const localMatches = findAnimeUrlsInLocalDb(localPrefix, MAX_TARGETS);
             const filteredLocal = filterSameSeriesUrls(finalSeedUrl, localMatches);
             for (const u of filteredLocal) {
+              if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(u)) {
+                skippedExisting++;
+                continue;
+              }
               if (enqueueTarget(u)) discoveredEpisodes++;
             }
           } catch {
@@ -1400,6 +1479,10 @@ class RobotManager {
           );
         }
         for (const u of matchedUrls) {
+          if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(u)) {
+            skippedExisting++;
+            continue;
+          }
           if (enqueueTarget(u)) discoveredEpisodes++;
         }
       }
@@ -1510,6 +1593,286 @@ class RobotManager {
         `Scan animé terminé : ${processed} page(s) analysée(s), ${saved} fiche(s) sauvegardée(s)${skipMsg}.`
       );
       return { processed, saved, discoveredEpisodes };
+    } finally {
+      this.endTask();
+    }
+  }
+
+  // --- Targeted Zero-Lecteur Re-analyzer (strictly ignores entries that already have lecteurs) ---
+  public async runZeroLecteursScan(options: {
+    mediaType?: 'anime' | 'all';
+    includeEmptySitemap?: boolean;
+    checkSupabase?: boolean;
+    concurrency?: number;
+    delayMs?: number;
+  } = {}): Promise<{
+    detected: number;
+    skippedWithLecteurs: number;
+    processed: number;
+    repaired: number;
+    stillEmpty: number;
+    discoveredEpisodes: number;
+  }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+    if (this.hydrating) {
+      throw new Error('Restauration initiale depuis Supabase en cours — veuillez patienter.');
+    }
+
+    const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
+    const includeEmptySitemap = options.includeEmptySitemap !== false;
+    const supabaseConfigured = getSupabaseConfig().configured;
+    const checkSupabase = options.checkSupabase !== false && supabaseConfigured;
+
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const concurrency = Math.max(1, Math.min(profile.maxConcurrency, options.concurrency ?? cfg.concurrency));
+    const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
+    const batchSize = Math.min(profile.supabaseBatchSize, 15);
+    const MAX_TARGETS = 5000;
+
+    const localSummary = getZeroLecteursSummary({ mediaType, includeEmptySitemap, limit: 1 });
+    const localTargets = getZeroLecteursTargetUrls({ mediaType, includeEmptySitemap, limit: 3000 });
+
+    const targets: Array<{ url: string; lastmod: string | null }> = [];
+    const seenKeys = new Set<string>();
+    let skippedWithLecteurs = localSummary.withLecteursIgnoredCount;
+
+    const enqueueTarget = (url: string, lastmod: string | null = null): boolean => {
+      if (targets.length >= MAX_TARGETS) return false;
+      const clean = (url || '').trim();
+      if (!clean) return false;
+      const key = clean.replace(/\/+$/, '');
+      if (seenKeys.has(key)) return false;
+      if (isUrlAlreadyInFilmsWithLecteurs(clean)) {
+        skippedWithLecteurs++;
+        return false;
+      }
+      seenKeys.add(key);
+      targets.push({ url: clean, lastmod });
+      return true;
+    };
+
+    for (const item of localTargets) {
+      enqueueTarget(item.url, item.lastmod);
+    }
+
+    this.beginTask('zero_lecteurs', Math.max(1, targets.length));
+
+    let processed = 0;
+    let repaired = 0;
+    let stillEmpty = 0;
+    let discoveredEpisodes = 0;
+    let activeWorkers = 0;
+    let index = 0;
+    let memoryAborted = false;
+
+    const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
+    const syncLecteursBuffer: LecteurRecord[] = [];
+    let lastFlushAtMs = Date.now();
+    let flushPromise: Promise<void> = Promise.resolve();
+
+    const flushSupabaseBatch = async () => {
+      if (!supabaseConfigured) {
+        syncFilmsBuffer.length = 0;
+        syncLecteursBuffer.length = 0;
+        return;
+      }
+      if (syncFilmsBuffer.length === 0 && syncLecteursBuffer.length === 0) return;
+
+      lastFlushAtMs = Date.now();
+      const filmsToPush = syncFilmsBuffer.splice(0);
+      const lecteursToPush = syncLecteursBuffer.splice(0);
+
+      flushPromise = flushPromise.then(async () => {
+        try {
+          await pushFilmsAndLecteursToSupabase(filmsToPush, lecteursToPush);
+          lastFlushAtMs = Date.now();
+        } catch (err) {
+          this.log('warn', 'zero_lecteurs', `Synchro lot Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
+          if (syncFilmsBuffer.length + filmsToPush.length <= 400) {
+            syncFilmsBuffer.unshift(...filmsToPush);
+          }
+          if (syncLecteursBuffer.length + lecteursToPush.length <= 4000) {
+            syncLecteursBuffer.unshift(...lecteursToPush);
+          }
+        }
+      });
+      await flushPromise;
+    };
+
+    try {
+      // Optional remote scan when Supabase is configured (catches 0-lecteur rows if hydration was skipped/partial)
+      if (checkSupabase && !this.stopRequested) {
+        this.log('info', 'zero_lecteurs', 'Vérification Supabase des fiches à 0 lecteur et filtrage de celles déjà équipées…');
+        try {
+          const remoteScan = await fetchRemoteZeroLecteurFilms({ mediaType, limit: 2000 });
+          let addedFromRemote = 0;
+          for (const rf of remoteScan.zeroFilms) {
+            if (enqueueTarget(rf.url_source, null)) {
+              addedFromRemote++;
+            }
+          }
+          if (remoteScan.withLecteursCount > skippedWithLecteurs) {
+            skippedWithLecteurs = remoteScan.withLecteursCount;
+          }
+          if (addedFromRemote > 0) {
+            this.log('info', 'zero_lecteurs', `${addedFromRemote} fiche(s) à 0 lecteur supplémentaire(s) détectée(s) depuis Supabase.`);
+          }
+        } catch (sbErr) {
+          this.log('warn', 'zero_lecteurs', `Contrôle Supabase partiel : ${sbErr instanceof Error ? sbErr.message : 'erreur'}`);
+        }
+      }
+
+      // Strictly verify against Supabase that none of the queued targets already have lecteurs remotely
+      if (supabaseConfigured && targets.length > 0 && !this.stopRequested) {
+        try {
+          const remoteWithLecteurs = await fetchExistingFilmUrlsWithLecteursInSupabase(
+            targets.map((t) => t.url)
+          );
+          if (remoteWithLecteurs.size > 0) {
+            const filtered = targets.filter((t) => !remoteWithLecteurs.has(t.url));
+            const remoteSkipCount = targets.length - filtered.length;
+            targets.length = 0;
+            targets.push(...filtered);
+            skippedWithLecteurs += remoteSkipCount;
+            markSitemapEntriesBatchExtracted(Array.from(remoteWithLecteurs));
+          }
+        } catch {
+          // Non-fatal: continue with local filter
+        }
+      }
+
+      const detected = targets.length;
+      this.log(
+        'info',
+        'zero_lecteurs',
+        `Détection (${mediaType === 'anime' ? 'Animés' : 'Tous médias'}) : ${detected} cible(s) à 0 lecteur · ${skippedWithLecteurs} fiche(s) ayant déjà ≥1 lecteur ignorée(s).`
+      );
+
+      if (detected === 0) {
+        this.log(
+          'success',
+          'zero_lecteurs',
+          `Aucun élément à 0 lecteur à réanalyser (${skippedWithLecteurs} fiche(s) déjà équipées de lecteurs ignorée(s)).`
+        );
+        return {
+          detected: 0,
+          skippedWithLecteurs,
+          processed: 0,
+          repaired: 0,
+          stillEmpty: 0,
+          discoveredEpisodes: 0,
+        };
+      }
+
+      this.updateProgress(0, targets.length, 0, targets[0]?.url ?? null);
+
+      const worker = async () => {
+        while (true) {
+          if (await this.waitIfPaused()) break;
+          const myIdx = index++;
+          if (myIdx >= targets.length) break;
+          if (myIdx % 25 === 0 && this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'zero_lecteurs')) {
+            memoryAborted = true;
+            this.stopRequested = true;
+            break;
+          }
+
+          const target = targets[myIdx];
+          if (isUrlAlreadyInFilmsWithLecteurs(target.url)) {
+            markSitemapEntryScanned(target.url, 'extracted');
+            skippedWithLecteurs++;
+            processed++;
+            this.updateProgress(processed, Math.max(this.progress.total, targets.length), activeWorkers, target.url);
+            continue;
+          }
+
+          activeWorkers++;
+          this.updateProgress(processed, Math.max(this.progress.total, targets.length), activeWorkers, target.url);
+
+          try {
+            const preview = await this.extractSingleUrlPreview(target.url, { persist: false });
+
+            // Discover episode links if this was an overview page or linked to missing episodes
+            const rawEps = preview.result.discoveredEpisodeUrls || [];
+            const extraEps = rawEps.length > 0 ? filterSameSeriesUrls(preview.result.url_source || target.url, rawEps) : [];
+            if (extraEps.length > 0) {
+              insertNewDiscoveredSitemapUrls(extraEps);
+              for (const epUrl of extraEps) {
+                if (enqueueTarget(epUrl, null)) {
+                  discoveredEpisodes++;
+                }
+              }
+            }
+
+            if (preview.saved) {
+              insertSitemapEntriesBatch([{ url: target.url, lastmod: target.lastmod }]);
+              const upserted = upsertFilmAndLecteurs({
+                ...preview.result,
+                lastmod: target.lastmod ?? new Date().toISOString(),
+              });
+              markSitemapEntryScanned(target.url, 'extracted');
+              repaired++;
+              syncFilmsBuffer.push(upserted.film);
+              syncLecteursBuffer.push(...upserted.lecteurs);
+              this.log(
+                'success',
+                'zero_lecteurs',
+                `Réparé : ${upserted.film.titre} → ${upserted.lecteurs.length} lecteur(s) trouvé(s).`
+              );
+              if (
+                syncFilmsBuffer.length >= batchSize ||
+                syncLecteursBuffer.length >= 100 ||
+                (syncFilmsBuffer.length > 0 && Date.now() - lastFlushAtMs >= 5000)
+              ) {
+                await flushSupabaseBatch();
+              }
+            } else {
+              stillEmpty++;
+              const isBlocked = preview.httpStatus === 403 || preview.httpStatus === 429 || preview.httpStatus >= 500;
+              markSitemapEntryScanned(target.url, isBlocked ? 'error' : 'empty');
+              if (isBlocked) {
+                this.log('warn', 'zero_lecteurs', `${target.url} → HTTP ${preview.httpStatus} (bloqué/erreur source)`);
+              }
+            }
+          } catch (err) {
+            stillEmpty++;
+            markSitemapEntryScanned(target.url, 'error');
+            this.log(
+              'error',
+              'zero_lecteurs',
+              `Erreur sur ${target.url} : ${err instanceof Error ? err.message : 'inconnue'}`
+            );
+          } finally {
+            activeWorkers--;
+            processed++;
+            this.updateProgress(processed, Math.max(this.progress.total, targets.length), activeWorkers, target.url);
+            if (!this.stopRequested && delayMs > 0) {
+              await new Promise((r) => setTimeout(r, delayMs));
+            }
+          }
+        }
+      };
+
+      while (!this.stopRequested && !memoryAborted && index < targets.length) {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      }
+
+      await flushSupabaseBatch();
+      const epMsg = discoveredEpisodes > 0 ? `, ${discoveredEpisodes} épisode(s) découvert(s)` : '';
+      this.log(
+        'success',
+        'zero_lecteurs',
+        `Réanalyse 0-lecteur terminée : ${processed} analysée(s), ${repaired} réparée(s), ${stillEmpty} toujours à 0 lecteur, ${skippedWithLecteurs} déjà équipée(s) ignorée(s)${epMsg}.`
+      );
+      return {
+        detected,
+        skippedWithLecteurs,
+        processed,
+        repaired,
+        stillEmpty,
+        discoveredEpisodes,
+      };
     } finally {
       this.endTask();
     }
@@ -1743,7 +2106,7 @@ class RobotManager {
       if (this.cycleStopRequested) return { ok: false, issue: 'Arrêté par l’opérateur' };
       try {
         const preview = await this.extractSingleUrlPreview(s.url, {
-          persist: !isUrlAlreadyInFilms(s.url),
+          persist: !isUrlAlreadyInFilmsWithLecteurs(s.url),
         });
         if (preview.httpStatus === 403 || preview.httpStatus === 429 || preview.blockedReason?.includes('anti-bot')) {
           const msg = `Pré-vol bloqué (HTTP ${preview.httpStatus}) sur ${s.url}`;
