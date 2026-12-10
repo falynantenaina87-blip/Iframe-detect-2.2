@@ -1045,6 +1045,13 @@ class RobotManager {
           await pushFilmsAndLecteursToSupabase(filmsToPush, lecteursToPush);
         } catch (err) {
           this.log('warn', 'extractor', `Synchro lot Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
+          // Re-queue bounded batch so transient failures are retried on next flush instead of dropped
+          if (syncFilmsBuffer.length + filmsToPush.length <= 400) {
+            syncFilmsBuffer.unshift(...filmsToPush);
+          }
+          if (syncLecteursBuffer.length + lecteursToPush.length <= 4000) {
+            syncLecteursBuffer.unshift(...lecteursToPush);
+          }
         }
       });
       await flushPromise;
@@ -1104,7 +1111,7 @@ class RobotManager {
             saved++;
             syncFilmsBuffer.push(upserted.film);
             syncLecteursBuffer.push(...upserted.lecteurs);
-            if (syncFilmsBuffer.length >= batchSize) {
+            if (syncFilmsBuffer.length >= batchSize || syncLecteursBuffer.length >= batchSize * 5) {
               await flushSupabaseBatch();
             }
           } else {

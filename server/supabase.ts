@@ -380,6 +380,427 @@ export async function fetchExistingFilmUrlsInSupabase(urls: string[]): Promise<S
   return existingInputUrls;
 }
 
+const SUPABASE_FETCH_TIMEOUT_MS = 30000;
+const SUPABASE_FILMS_CHUNK = 100;
+const SUPABASE_LECTEURS_CHUNK = 200;
+const MAX_URL_CACHE_SIZE = 5000;
+
+let cachedRemoteBaseUrl = '';
+let nextRemoteFilmId = 0;
+let nextRemoteLecteurId = 0;
+const remoteFilmIdByUrlCache = new Map<string, number>();
+
+function resetRemoteStateIfNeeded(url: string): void {
+  if (cachedRemoteBaseUrl !== url) {
+    cachedRemoteBaseUrl = url;
+    nextRemoteFilmId = 0;
+    nextRemoteLecteurId = 0;
+    remoteFilmIdByUrlCache.clear();
+  }
+}
+
+function cacheRemoteFilmId(urlSource: string, remoteId: number): void {
+  if (remoteFilmIdByUrlCache.size >= MAX_URL_CACHE_SIZE) {
+    remoteFilmIdByUrlCache.clear();
+  }
+  remoteFilmIdByUrlCache.set(urlSource, remoteId);
+}
+
+function buildPostgrestInList(values: string[]): string {
+  return values.map((v) => `"${v.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',');
+}
+
+async function fetchSupabaseWithRetry(
+  url: string,
+  init: RequestInit,
+  retries = 2
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(SUPABASE_FETCH_TIMEOUT_MS),
+      });
+      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
+        await res.text().catch(() => '');
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await new Promise((r) => setTimeout(r, 700 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Erreur réseau Supabase');
+}
+
+async function fetchRemoteMaxId(
+  cfg: { url: string; key: string },
+  table: 'films' | 'lecteurs'
+): Promise<number> {
+  const res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/${table}?select=id&order=id.desc&limit=1`, {
+    method: 'GET',
+    headers: getHeaders(cfg.key),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`Supabase max(id) ${table} HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
+  }
+  const rows = (await res.json()) as Array<{ id?: number }>;
+  return Array.isArray(rows) && rows.length > 0 && Number.isFinite(Number(rows[0].id))
+    ? Number(rows[0].id)
+    : 0;
+}
+
+async function ensureNextRemoteFilmId(cfg: { url: string; key: string }): Promise<number> {
+  resetRemoteStateIfNeeded(cfg.url);
+  if (nextRemoteFilmId <= 0) {
+    nextRemoteFilmId = (await fetchRemoteMaxId(cfg, 'films')) + 1;
+  }
+  return nextRemoteFilmId;
+}
+
+async function ensureNextRemoteLecteurId(cfg: { url: string; key: string }): Promise<number> {
+  resetRemoteStateIfNeeded(cfg.url);
+  if (nextRemoteLecteurId <= 0) {
+    nextRemoteLecteurId = (await fetchRemoteMaxId(cfg, 'lecteurs')) + 1;
+  }
+  return nextRemoteLecteurId;
+}
+
+async function fetchRemoteFilmsByUrls(
+  cfg: { url: string; key: string },
+  urls: string[]
+): Promise<Map<string, number>> {
+  const result = new Map<string, number>();
+  const uniqueUrls = Array.from(new Set(urls.map((u) => u.trim()).filter(Boolean)));
+  for (let i = 0; i < uniqueUrls.length; i += 25) {
+    const slice = uniqueUrls.slice(i, i + 25);
+    const inList = buildPostgrestInList(slice);
+    const endpoint = `${cfg.url}/rest/v1/films?select=id,url_source&url_source=in.(${encodeURIComponent(inList)})`;
+    const res = await fetchSupabaseWithRetry(endpoint, {
+      method: 'GET',
+      headers: getHeaders(cfg.key),
+    });
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Supabase lookup films HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
+    }
+    const rows = (await res.json()) as Array<{ id?: number; url_source?: string }>;
+    if (Array.isArray(rows)) {
+      for (const r of rows) {
+        if (r?.url_source && Number.isFinite(Number(r.id))) {
+          const id = Number(r.id);
+          result.set(r.url_source, id);
+          cacheRemoteFilmId(r.url_source, id);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+async function fetchRemoteLecteursByFilmIds(
+  cfg: { url: string; key: string },
+  filmIds: number[]
+): Promise<Map<string, { id: number; qualite: string }>> {
+  const result = new Map<string, { id: number; qualite: string }>();
+  const uniqueIds = Array.from(new Set(filmIds.filter((id) => Number.isFinite(id) && id > 0)));
+  for (let i = 0; i < uniqueIds.length; i += 15) {
+    const slice = uniqueIds.slice(i, i + 15);
+    let lastId = 0;
+    while (true) {
+      const endpoint = `${cfg.url}/rest/v1/lecteurs?select=id,film_id,url_iframe,qualite&film_id=in.(${slice.join(',')})&id=gt.${lastId}&order=id.asc&limit=1000`;
+      const res = await fetchSupabaseWithRetry(endpoint, {
+        method: 'GET',
+        headers: getHeaders(cfg.key),
+      });
+      if (!res.ok) {
+        const detail = await res.text().catch(() => '');
+        throw new Error(`Supabase lookup lecteurs HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
+      }
+      const rows = (await res.json()) as Array<{
+        id?: number;
+        film_id?: number;
+        url_iframe?: string;
+        qualite?: string;
+      }>;
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      for (const r of rows) {
+        if (Number.isFinite(Number(r.id)) && Number.isFinite(Number(r.film_id)) && r.url_iframe) {
+          result.set(`${Number(r.film_id)}::${r.url_iframe.trim()}`, {
+            id: Number(r.id),
+            qualite: String(r.qualite || 'Inconnue'),
+          });
+        }
+      }
+      lastId = Number(rows[rows.length - 1].id || 0);
+      if (rows.length < 1000 || lastId <= 0) break;
+    }
+  }
+  return result;
+}
+
+async function upsertFilmsSafe(
+  cfg: { url: string; key: string },
+  films: FilmRecord[],
+  options: { onlyInsertMissing?: boolean } = {}
+): Promise<{ remoteIdByUrl: Map<string, number>; uploaded: number }> {
+  const remoteIdByUrl = new Map<string, number>();
+  if (films.length === 0) return { remoteIdByUrl, uploaded: 0 };
+
+  const filmMap = new Map<string, FilmRecord>();
+  for (const f of films) {
+    const url = (f?.url_source || '').trim();
+    if (url) {
+      filmMap.set(url, { ...f, url_source: url });
+    }
+  }
+  const dedupedFilms = Array.from(filmMap.values());
+  let uploaded = 0;
+
+  for (let i = 0; i < dedupedFilms.length; i += SUPABASE_FILMS_CHUNK) {
+    const slice = dedupedFilms.slice(i, i + SUPABASE_FILMS_CHUNK);
+    const existingByUrl = await fetchRemoteFilmsByUrls(
+      cfg,
+      slice.map((f) => f.url_source)
+    );
+    for (const [u, rid] of existingByUrl.entries()) {
+      remoteIdByUrl.set(u, rid);
+    }
+
+    const toPush = options.onlyInsertMissing
+      ? slice.filter((f) => !existingByUrl.has(f.url_source))
+      : slice;
+
+    if (toPush.length === 0) {
+      await yieldEventLoop();
+      continue;
+    }
+
+    await ensureNextRemoteFilmId(cfg);
+    let payload = toPush.map((f) => {
+      const existingId = existingByUrl.get(f.url_source);
+      const assignedId = existingId ?? nextRemoteFilmId++;
+      remoteIdByUrl.set(f.url_source, assignedId);
+      cacheRemoteFilmId(f.url_source, assignedId);
+      return {
+        ...f,
+        id: assignedId,
+      };
+    });
+
+    let res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/films?on_conflict=url_source`, {
+      method: 'POST',
+      headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+      body: JSON.stringify(payload),
+    });
+
+    if (res.status === 409) {
+      // Refresh max(id) and existing URLs if another writer advanced the table
+      await res.text().catch(() => '');
+      const refreshedExisting = await fetchRemoteFilmsByUrls(
+        cfg,
+        toPush.map((f) => f.url_source)
+      );
+      nextRemoteFilmId = (await fetchRemoteMaxId(cfg, 'films')) + 1;
+      payload = toPush.map((f) => {
+        const existingId = refreshedExisting.get(f.url_source);
+        const assignedId = existingId ?? nextRemoteFilmId++;
+        remoteIdByUrl.set(f.url_source, assignedId);
+        cacheRemoteFilmId(f.url_source, assignedId);
+        return {
+          ...f,
+          id: assignedId,
+        };
+      });
+      res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/films?on_conflict=url_source`, {
+        method: 'POST',
+        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Supabase sync films HTTP ${res.status}${detail ? ` (${detail.slice(0, 140)})` : ''}`);
+    }
+    uploaded += payload.length;
+    await yieldEventLoop();
+  }
+
+  return { remoteIdByUrl, uploaded };
+}
+
+async function resolveRemoteFilmIdsForLecteurs(
+  cfg: { url: string; key: string },
+  lecteurs: LecteurRecord[],
+  knownLocalUrlByFilmId: Map<number, string>,
+  knownRemoteIdByUrl: Map<string, number>
+): Promise<Map<number, number>> {
+  const localToRemoteFilmId = new Map<number, number>();
+  const missingLocalFilmIds = Array.from(
+    new Set(lecteurs.map((l) => l.film_id).filter((id) => id > 0 && !knownLocalUrlByFilmId.has(id)))
+  );
+
+  for (let i = 0; i < missingLocalFilmIds.length; i += 200) {
+    const idSlice = missingLocalFilmIds.slice(i, i + 200);
+    const placeholders = idSlice.map(() => '?').join(',');
+    const rows = db
+      .prepare(`SELECT id, url_source FROM films WHERE id IN (${placeholders})`)
+      .all(...idSlice) as Array<{ id: number; url_source: string }>;
+    for (const r of rows) {
+      knownLocalUrlByFilmId.set(Number(r.id), r.url_source.trim());
+    }
+  }
+
+  const urlsToLookup: string[] = [];
+  for (const l of lecteurs) {
+    const url = knownLocalUrlByFilmId.get(l.film_id);
+    if (!url) continue;
+    const known = knownRemoteIdByUrl.get(url) ?? remoteFilmIdByUrlCache.get(url);
+    if (known !== undefined) {
+      localToRemoteFilmId.set(l.film_id, known);
+    } else {
+      urlsToLookup.push(url);
+    }
+  }
+
+  if (urlsToLookup.length > 0) {
+    const fetchedMap = await fetchRemoteFilmsByUrls(cfg, urlsToLookup);
+    for (const [u, rid] of fetchedMap.entries()) {
+      knownRemoteIdByUrl.set(u, rid);
+    }
+    const stillMissingUrls = Array.from(new Set(urlsToLookup)).filter((u) => !fetchedMap.has(u));
+    if (stillMissingUrls.length > 0) {
+      const missingFilmRows: FilmRecord[] = [];
+      for (let i = 0; i < stillMissingUrls.length; i += 100) {
+        const uSlice = stillMissingUrls.slice(i, i + 100);
+        const placeholders = uSlice.map(() => '?').join(',');
+        const rows = db
+          .prepare(`SELECT * FROM films WHERE url_source IN (${placeholders})`)
+          .all(...uSlice) as unknown as FilmRecord[];
+        missingFilmRows.push(...rows);
+      }
+      if (missingFilmRows.length > 0) {
+        const { remoteIdByUrl } = await upsertFilmsSafe(cfg, missingFilmRows, { onlyInsertMissing: true });
+        for (const [u, rid] of remoteIdByUrl.entries()) {
+          knownRemoteIdByUrl.set(u, rid);
+        }
+      }
+    }
+
+    for (const l of lecteurs) {
+      const url = knownLocalUrlByFilmId.get(l.film_id);
+      if (!url) continue;
+      const rid = knownRemoteIdByUrl.get(url) ?? remoteFilmIdByUrlCache.get(url);
+      if (rid !== undefined) {
+        localToRemoteFilmId.set(l.film_id, rid);
+      }
+    }
+  }
+
+  return localToRemoteFilmId;
+}
+
+async function upsertLecteursSafe(
+  cfg: { url: string; key: string },
+  lecteurs: LecteurRecord[],
+  knownLocalUrlByFilmId: Map<number, string>,
+  knownRemoteIdByUrl: Map<string, number>,
+  options: { onlyNewOrChanged?: boolean } = {}
+): Promise<number> {
+  if (lecteurs.length === 0) return 0;
+
+  const localToRemoteFilmId = await resolveRemoteFilmIdsForLecteurs(
+    cfg,
+    lecteurs,
+    knownLocalUrlByFilmId,
+    knownRemoteIdByUrl
+  );
+
+  const lecteurMap = new Map<string, LecteurRecord>();
+  for (const l of lecteurs) {
+    const remoteFilmId = localToRemoteFilmId.get(l.film_id);
+    const iframe = (l?.url_iframe || '').trim();
+    if (!remoteFilmId || !iframe) continue;
+    lecteurMap.set(`${remoteFilmId}::${iframe}`, {
+      ...l,
+      film_id: remoteFilmId,
+      url_iframe: iframe,
+    });
+  }
+
+  const dedupedLecteurs = Array.from(lecteurMap.values());
+  let uploaded = 0;
+
+  for (let i = 0; i < dedupedLecteurs.length; i += SUPABASE_LECTEURS_CHUNK) {
+    const slice = dedupedLecteurs.slice(i, i + SUPABASE_LECTEURS_CHUNK);
+    const sliceFilmIds = Array.from(new Set(slice.map((l) => l.film_id)));
+    const existingByKey = await fetchRemoteLecteursByFilmIds(cfg, sliceFilmIds);
+
+    const toPush = options.onlyNewOrChanged
+      ? slice.filter((l) => {
+          const existing = existingByKey.get(`${l.film_id}::${l.url_iframe}`);
+          return !existing || existing.qualite !== l.qualite;
+        })
+      : slice;
+
+    if (toPush.length === 0) {
+      await yieldEventLoop();
+      continue;
+    }
+
+    await ensureNextRemoteLecteurId(cfg);
+    let payload = toPush.map((l) => {
+      const existing = existingByKey.get(`${l.film_id}::${l.url_iframe}`);
+      return {
+        ...l,
+        id: existing ? existing.id : nextRemoteLecteurId++,
+      };
+    });
+
+    let res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
+      method: 'POST',
+      headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+      body: JSON.stringify(payload),
+    });
+
+    if (res.status === 409) {
+      await res.text().catch(() => '');
+      const refreshedExisting = await fetchRemoteLecteursByFilmIds(cfg, sliceFilmIds);
+      nextRemoteLecteurId = (await fetchRemoteMaxId(cfg, 'lecteurs')) + 1;
+      payload = toPush.map((l) => {
+        const existing = refreshedExisting.get(`${l.film_id}::${l.url_iframe}`);
+        return {
+          ...l,
+          id: existing ? existing.id : nextRemoteLecteurId++,
+        };
+      });
+      res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
+        method: 'POST',
+        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
+        body: JSON.stringify(payload),
+      });
+    }
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Supabase sync lecteurs HTTP ${res.status}${detail ? ` (${detail.slice(0, 140)})` : ''}`);
+    }
+    uploaded += payload.length;
+    await yieldEventLoop();
+  }
+
+  return uploaded;
+}
+
 export async function pushFilmsAndLecteursToSupabase(
   films: FilmRecord[],
   lecteurs: LecteurRecord[]
@@ -387,51 +808,15 @@ export async function pushFilmsAndLecteursToSupabase(
   const cfg = getSupabaseConfig();
   if (!cfg.configured) return;
 
-  if (films.length > 0) {
-    const filmMap = new Map<string, FilmRecord>();
-    for (const f of films) {
-      if (f?.url_source) {
-        filmMap.set(f.url_source.trim(), f);
-      }
-    }
-    const dedupedFilms = Array.from(filmMap.values());
-
-    if (dedupedFilms.length > 0) {
-      const res = await fetch(`${cfg.url}/rest/v1/films?on_conflict=url_source`, {
-        method: 'POST',
-        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
-        body: JSON.stringify(dedupedFilms),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        const detail = await res.text().catch(() => '');
-        throw new Error(`Supabase sync films HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
-      }
+  const localUrlByFilmId = new Map<number, string>();
+  for (const f of films) {
+    if (f?.id && f?.url_source) {
+      localUrlByFilmId.set(f.id, f.url_source.trim());
     }
   }
 
-  if (lecteurs.length > 0) {
-    const lecteurMap = new Map<string, LecteurRecord>();
-    for (const l of lecteurs) {
-      if (l?.film_id && l?.url_iframe) {
-        lecteurMap.set(`${l.film_id}::${l.url_iframe.trim()}`, l);
-      }
-    }
-    const dedupedLecteurs = Array.from(lecteurMap.values());
-
-    if (dedupedLecteurs.length > 0) {
-      const res = await fetch(`${cfg.url}/rest/v1/lecteurs?on_conflict=film_id,url_iframe`, {
-        method: 'POST',
-        headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
-        body: JSON.stringify(dedupedLecteurs),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) {
-        const detail = await res.text().catch(() => '');
-        throw new Error(`Supabase sync lecteurs HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
-      }
-    }
-  }
+  const { remoteIdByUrl } = await upsertFilmsSafe(cfg, films);
+  await upsertLecteursSafe(cfg, lecteurs, localUrlByFilmId, remoteIdByUrl);
 }
 
 export async function pushSitemapBatchToSupabase(
@@ -442,21 +827,22 @@ export async function pushSitemapBatchToSupabase(
 
   for (let i = 0; i < entries.length; i += 500) {
     const slice = entries.slice(i, i + 500);
-    const res = await fetch(`${cfg.url}/rest/v1/sitemap_entries?on_conflict=url`, {
+    const res = await fetchSupabaseWithRetry(`${cfg.url}/rest/v1/sitemap_entries?on_conflict=url`, {
       method: 'POST',
       headers: getHeaders(cfg.key, { Prefer: 'resolution=merge-duplicates' }),
       body: JSON.stringify(slice),
-      signal: AbortSignal.timeout(15000),
     });
     if (!res.ok) {
-      throw new Error(`Supabase sync sitemap HTTP ${res.status}`);
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Supabase sync sitemap HTTP ${res.status}${detail ? ` (${detail.slice(0, 120)})` : ''}`);
     }
     await yieldEventLoop();
   }
 }
 
 /**
- * Streams all local SQLite records in 500-row cursor batches to Supabase without loading full DB in RAM.
+ * Streams all local SQLite records in bounded cursor batches to Supabase without loading full DB in RAM.
+ * Resolves remote film IDs via url_source and avoids PK/FK collisions when local SQLite and Supabase diverge.
  */
 export async function fullSyncLocalToSupabase(
   onLog: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void
@@ -466,33 +852,83 @@ export async function fullSyncLocalToSupabase(
     throw new Error('Supabase non configuré (SUPABASE_URL ou SUPABASE_SERVICE_ROLE_KEY manquant).');
   }
 
-  let filmsSynced = 0;
+  resetRemoteStateIfNeeded(cfg.url);
+
+  let filmsScanned = 0;
+  let filmsUploaded = 0;
+  let filmErrors = 0;
   let lastFilmId = 0;
+  const localUrlByFilmId = new Map<number, string>();
+  const remoteIdByUrl = new Map<string, number>();
+
   while (true) {
     const batch = db
-      .prepare('SELECT * FROM films WHERE id > ? ORDER BY id ASC LIMIT 500')
+      .prepare('SELECT * FROM films WHERE id > ? ORDER BY id ASC LIMIT 200')
       .all(lastFilmId) as unknown as FilmRecord[];
     if (batch.length === 0) break;
     lastFilmId = batch[batch.length - 1].id;
-    await pushFilmsAndLecteursToSupabase(batch, []);
-    filmsSynced += batch.length;
+
+    if (localUrlByFilmId.size > MAX_URL_CACHE_SIZE) localUrlByFilmId.clear();
+    if (remoteIdByUrl.size > MAX_URL_CACHE_SIZE) remoteIdByUrl.clear();
+    for (const f of batch) {
+      localUrlByFilmId.set(f.id, f.url_source.trim());
+    }
+
+    try {
+      const { remoteIdByUrl: resolved, uploaded } = await upsertFilmsSafe(cfg, batch, { onlyInsertMissing: true });
+      for (const [u, rid] of resolved.entries()) {
+        remoteIdByUrl.set(u, rid);
+      }
+      filmsUploaded += uploaded;
+    } catch (err) {
+      filmErrors++;
+      onLog('warn', `Lot films (id <= ${lastFilmId}) ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
+    }
+
+    filmsScanned += batch.length;
+    if (filmsScanned % 2000 === 0) {
+      if (typeof (globalThis as { gc?: () => void }).gc === 'function' && getRssMb() > MEMORY_GC_THRESHOLD_MB) {
+        (globalThis as { gc: () => void }).gc();
+      }
+      onLog('info', `Synchronisation films : ${filmsScanned} vérifiées (${filmsUploaded} ajoutées sur Supabase)…`);
+    }
     await yieldEventLoop();
   }
-  onLog('info', `Synchronisation Supabase : ${filmsSynced} fiches envoyées.`);
+  onLog('info', `Synchronisation Supabase : ${filmsScanned} fiches vérifiées, ${filmsUploaded} ajoutées.`);
 
-  let lecteursSynced = 0;
+  let lecteursScanned = 0;
+  let lecteursUploaded = 0;
+  let lecteurErrors = 0;
   let lastLecteurId = 0;
   while (true) {
     const batch = db
-      .prepare('SELECT * FROM lecteurs WHERE id > ? ORDER BY id ASC LIMIT 500')
+      .prepare('SELECT * FROM lecteurs WHERE id > ? ORDER BY id ASC LIMIT 250')
       .all(lastLecteurId) as unknown as LecteurRecord[];
     if (batch.length === 0) break;
     lastLecteurId = batch[batch.length - 1].id;
-    await pushFilmsAndLecteursToSupabase([], batch);
-    lecteursSynced += batch.length;
+
+    if (localUrlByFilmId.size > MAX_URL_CACHE_SIZE) localUrlByFilmId.clear();
+    if (remoteIdByUrl.size > MAX_URL_CACHE_SIZE) remoteIdByUrl.clear();
+
+    try {
+      lecteursUploaded += await upsertLecteursSafe(cfg, batch, localUrlByFilmId, remoteIdByUrl, {
+        onlyNewOrChanged: true,
+      });
+    } catch (err) {
+      lecteurErrors++;
+      onLog('warn', `Lot lecteurs (id <= ${lastLecteurId}) ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
+    }
+
+    lecteursScanned += batch.length;
+    if (lecteursScanned % 10000 === 0) {
+      if (typeof (globalThis as { gc?: () => void }).gc === 'function' && getRssMb() > MEMORY_GC_THRESHOLD_MB) {
+        (globalThis as { gc: () => void }).gc();
+      }
+      onLog('info', `Synchronisation lecteurs : ${lecteursScanned} vérifiés (${lecteursUploaded} envoyés vers Supabase)…`);
+    }
     await yieldEventLoop();
   }
-  onLog('info', `Synchronisation Supabase : ${lecteursSynced} lecteurs envoyés.`);
+  onLog('info', `Synchronisation Supabase : ${lecteursScanned} lecteurs vérifiés, ${lecteursUploaded} envoyés.`);
 
   let sitemapSynced = 0;
   let lastUrl = '';
@@ -502,13 +938,23 @@ export async function fullSyncLocalToSupabase(
       .all(lastUrl) as Array<{ url: string; lastmod: string | null }>;
     if (batch.length === 0) break;
     lastUrl = batch[batch.length - 1].url;
-    await pushSitemapBatchToSupabase(batch);
-    sitemapSynced += batch.length;
+    try {
+      await pushSitemapBatchToSupabase(batch);
+      sitemapSynced += batch.length;
+    } catch (err) {
+      onLog('warn', `Lot sitemap ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
+    }
     await yieldEventLoop();
   }
-  onLog('success', `Synchronisation complète terminée (${filmsSynced} fiches, ${lecteursSynced} lecteurs, ${sitemapSynced} URLs).`);
 
-  return { filmsSynced, lecteursSynced, sitemapSynced };
+  const errSummary =
+    filmErrors > 0 || lecteurErrors > 0 ? ` (${filmErrors + lecteurErrors} lot(s) en erreur)` : '';
+  onLog(
+    filmErrors > 0 || lecteurErrors > 0 ? 'warn' : 'success',
+    `Synchronisation complète terminée : +${filmsUploaded} fiches, +${lecteursUploaded} lecteurs, ${sitemapSynced} URLs vérifiées${errSummary}.`
+  );
+
+  return { filmsSynced: filmsUploaded, lecteursSynced: lecteursUploaded, sitemapSynced };
 }
 
 export function getSupabaseSchemaSql(): string {

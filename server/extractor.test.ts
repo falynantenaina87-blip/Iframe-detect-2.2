@@ -467,6 +467,166 @@ test('post-deployment hydration skips already-indexed animes and trailing-slash 
     ]);
     assert.deepEqual(newlyInserted, ['https://source1.test/anime/red-river/red-river-03-vostfr/']);
 
+    // Verify Supabase sync resolves divergent remote film_id / lecteur id without PK/FK collisions
+    const upsertedLocal = dbMod.upsertFilmAndLecteurs({
+      media_type: 'anime',
+      titre: 'Red River 01 VOSTFR',
+      titre_serie: 'Red River',
+      saison: 1,
+      episode: 1,
+      code_episode: 'S01E01',
+      annee: null,
+      slug: 'red-river-01-vostfr',
+      cle_tri: 'red-river#S01E01',
+      tmdb_id: null,
+      url_source: 'https://source1.test/anime/red-river/red-river-01-vostfr/',
+      lastmod: '2026-12-01',
+      lecteurs: [
+        {
+          nom_serveur: 'Lecteur 1 · Vidmoly',
+          fournisseur: 'Vidmoly',
+          langue: 'VOSTFR',
+          qualite: '1080p',
+          url_iframe: 'https://vidmoly.example/embed-rr-01.html',
+        },
+      ],
+    });
+    assert.equal(upsertedLocal.film.id, 101);
+
+    const upsertedNew = dbMod.upsertFilmAndLecteurs({
+      media_type: 'anime',
+      titre: 'Red River 02 VOSTFR',
+      titre_serie: 'Red River',
+      saison: 1,
+      episode: 2,
+      code_episode: 'S01E02',
+      annee: null,
+      slug: 'red-river-02-vostfr',
+      cle_tri: 'red-river#S01E02',
+      tmdb_id: null,
+      url_source: 'https://source1.test/anime/red-river/red-river-02-vostfr/',
+      lastmod: '2026-12-02',
+      lecteurs: [
+        {
+          nom_serveur: 'Lecteur 1 · Filemoon',
+          fournisseur: 'Filemoon',
+          langue: 'VOSTFR',
+          qualite: '1080p',
+          url_iframe: 'https://filemoon.example/e/rr-02',
+        },
+      ],
+    });
+
+    const remoteFilms = new Map<string, { id: number; url_source: string }>([
+      // Remote has DIFFERENT id (42) for episode 01, and id 101 is taken by another film!
+      ['https://source1.test/anime/red-river/red-river-01-vostfr/', { id: 42, url_source: 'https://source1.test/anime/red-river/red-river-01-vostfr/' }],
+      ['https://source1.test/other-film/', { id: 101, url_source: 'https://source1.test/other-film/' }],
+    ]);
+    const remoteLecteurs: Array<{ id: number; film_id: number; url_iframe: string; qualite: string }> = [
+      { id: 1, film_id: 101, url_iframe: 'https://other.example/e/1', qualite: '720p' },
+    ];
+
+    const origFetch = globalThis.fetch;
+    process.env.SUPABASE_URL = 'https://mock-project.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'mock-service-role-key';
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = (init?.method || 'GET').toUpperCase();
+      const parsed = new URL(urlStr);
+
+      if (parsed.pathname === '/rest/v1/films' && method === 'GET') {
+        const order = parsed.searchParams.get('order');
+        if (order === 'id.desc') {
+          const maxId = Math.max(0, ...Array.from(remoteFilms.values()).map((r) => r.id));
+          return new Response(JSON.stringify(maxId > 0 ? [{ id: maxId }] : []), { status: 200 });
+        }
+        const inParam = parsed.searchParams.get('url_source') || '';
+        const matched = Array.from(remoteFilms.values()).filter((r) => inParam.includes(r.url_source));
+        return new Response(JSON.stringify(matched), { status: 200 });
+      }
+
+      if (parsed.pathname === '/rest/v1/films' && method === 'POST') {
+        const rows = JSON.parse(String(init?.body || '[]')) as Array<{ id: number; url_source: string }>;
+        for (const r of rows) {
+          const conflictId = Array.from(remoteFilms.values()).find(
+            (ex) => ex.id === r.id && ex.url_source !== r.url_source
+          );
+          if (conflictId) {
+            return new Response('duplicate key value violates unique constraint "films_pkey"', { status: 409 });
+          }
+          remoteFilms.set(r.url_source, { id: r.id, url_source: r.url_source });
+        }
+        return new Response('', { status: 201 });
+      }
+
+      if (parsed.pathname === '/rest/v1/lecteurs' && method === 'GET') {
+        const order = parsed.searchParams.get('order');
+        if (order === 'id.desc') {
+          const maxId = Math.max(0, ...remoteLecteurs.map((r) => r.id));
+          return new Response(JSON.stringify(maxId > 0 ? [{ id: maxId }] : []), { status: 200 });
+        }
+        const filmIn = parsed.searchParams.get('film_id') || '';
+        const ids = new Set(filmIn.replace(/^in\.\(|\)$/g, '').split(',').map(Number));
+        const matched = remoteLecteurs.filter((l) => ids.has(l.film_id));
+        return new Response(JSON.stringify(matched), { status: 200 });
+      }
+
+      if (parsed.pathname === '/rest/v1/lecteurs' && method === 'POST') {
+        const rows = JSON.parse(String(init?.body || '[]')) as Array<{
+          id: number;
+          film_id: number;
+          url_iframe: string;
+          qualite: string;
+        }>;
+        for (const r of rows) {
+          const hasFilm = Array.from(remoteFilms.values()).some((f) => f.id === r.film_id);
+          if (!hasFilm) {
+            return new Response('violates foreign key constraint "lecteurs_film_id_fkey"', { status: 409 });
+          }
+          const pkConflict = remoteLecteurs.find(
+            (l) => l.id === r.id && (l.film_id !== r.film_id || l.url_iframe !== r.url_iframe)
+          );
+          if (pkConflict) {
+            return new Response('duplicate key value violates unique constraint "lecteurs_pkey"', { status: 409 });
+          }
+          const idx = remoteLecteurs.findIndex((l) => l.film_id === r.film_id && l.url_iframe === r.url_iframe);
+          if (idx >= 0) remoteLecteurs[idx] = r;
+          else remoteLecteurs.push(r);
+        }
+        return new Response('', { status: 201 });
+      }
+
+      if (parsed.pathname === '/rest/v1/sitemap_entries' && method === 'POST') {
+        return new Response('', { status: 201 });
+      }
+
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const supaMod = await import('./supabase.ts');
+      const syncRes = await supaMod.fullSyncLocalToSupabase(() => {});
+      assert.equal(syncRes.filmsSynced, 1); // Only ep 02 was missing in Supabase
+      assert.equal(syncRes.lecteursSynced, 2); // Both ep 01 (remapped to film_id 42) and ep 02 (new film_id 102) synced!
+
+      const ep01Lecteur = remoteLecteurs.find((l) => l.url_iframe === 'https://vidmoly.example/embed-rr-01.html');
+      assert.ok(ep01Lecteur);
+      assert.equal(ep01Lecteur.film_id, 42);
+      assert.ok(ep01Lecteur.id > 1);
+
+      const ep02Film = remoteFilms.get('https://source1.test/anime/red-river/red-river-02-vostfr/');
+      assert.ok(ep02Film);
+      assert.notEqual(ep02Film.id, upsertedNew.film.id === 101 ? 101 : -1);
+      const ep02Lecteur = remoteLecteurs.find((l) => l.url_iframe === 'https://filemoon.example/e/rr-02');
+      assert.ok(ep02Lecteur);
+      assert.equal(ep02Lecteur.film_id, ep02Film.id);
+    } finally {
+      globalThis.fetch = origFetch;
+      delete process.env.SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+    }
+
     dbMod.db.close();
   } finally {
     delete process.env.SQLITE_DB_PATH;
