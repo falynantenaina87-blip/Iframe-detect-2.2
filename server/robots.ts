@@ -617,10 +617,21 @@ class RobotManager {
 
     if (result.lecteurs.length > 0) {
       if (shouldPersist) {
-        upsertFilmAndLecteurs({
+        const upserted = upsertFilmAndLecteurs({
           ...result,
           lastmod: opts.lastmod ?? new Date().toISOString(),
         });
+        if (getSupabaseConfig().configured) {
+          try {
+            await pushFilmsAndLecteursToSupabase([upserted.film], upserted.lecteurs);
+          } catch (err) {
+            this.log(
+              'warn',
+              'test',
+              `Synchro Supabase différée (${result.titre}) : ${err instanceof Error ? err.message : 'erreur'}`
+            );
+          }
+        }
         this.log(
           'success',
           'test',
@@ -985,7 +996,7 @@ class RobotManager {
     const delayMs = Math.max(0, options.delayMs ?? cfg.delay_ms);
     const forceRescan = Boolean(options.forceRescan);
     const retryErrors = Boolean(options.retryErrors);
-    const batchSize = profile.supabaseBatchSize;
+    const batchSize = Math.min(profile.supabaseBatchSize, 15);
 
     const estimatedPending = Math.max(1, getPendingUrlsCount());
     const runStartedAt = new Date().toISOString();
@@ -1028,6 +1039,7 @@ class RobotManager {
       return [];
     };
 
+    let lastFlushAtMs = Date.now();
     let flushPromise: Promise<void> = Promise.resolve();
     const flushSupabaseBatch = async () => {
       if (!getSupabaseConfig().configured) {
@@ -1037,12 +1049,14 @@ class RobotManager {
       }
       if (syncFilmsBuffer.length === 0 && syncLecteursBuffer.length === 0) return;
 
+      lastFlushAtMs = Date.now();
       const filmsToPush = syncFilmsBuffer.splice(0);
       const lecteursToPush = syncLecteursBuffer.splice(0);
 
       flushPromise = flushPromise.then(async () => {
         try {
           await pushFilmsAndLecteursToSupabase(filmsToPush, lecteursToPush);
+          lastFlushAtMs = Date.now();
         } catch (err) {
           this.log('warn', 'extractor', `Synchro lot Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
           // Re-queue bounded batch so transient failures are retried on next flush instead of dropped
@@ -1111,7 +1125,11 @@ class RobotManager {
             saved++;
             syncFilmsBuffer.push(upserted.film);
             syncLecteursBuffer.push(...upserted.lecteurs);
-            if (syncFilmsBuffer.length >= batchSize || syncLecteursBuffer.length >= batchSize * 5) {
+            if (
+              syncFilmsBuffer.length >= batchSize ||
+              syncLecteursBuffer.length >= 100 ||
+              (syncFilmsBuffer.length > 0 && Date.now() - lastFlushAtMs >= 5000)
+            ) {
               await flushSupabaseBatch();
             }
           } else {
@@ -1353,6 +1371,19 @@ class RobotManager {
     let checked = 0;
     let updated = 0;
     let activeWorkers = 0;
+    const updatedQualityLecteurs: LecteurRecord[] = [];
+    const flushQualityBatch = async () => {
+      if (!getSupabaseConfig().configured || updatedQualityLecteurs.length === 0) {
+        updatedQualityLecteurs.length = 0;
+        return;
+      }
+      const batch = updatedQualityLecteurs.splice(0);
+      try {
+        await pushFilmsAndLecteursToSupabase([], batch);
+      } catch (err) {
+        this.log('warn', 'quality', `Synchro qualité Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
+      }
+    };
 
     const worker = async () => {
       while (true) {
@@ -1397,6 +1428,14 @@ class RobotManager {
             if (bestQuality !== 'Inconnue' && getQualityRank(bestQuality) > getQualityRank(lecteur.qualite)) {
               updateLecteurQuality(lecteur.id, bestQuality);
               updated++;
+              updatedQualityLecteurs.push({
+                ...lecteur,
+                qualite: bestQuality,
+                date_verification: new Date().toISOString(),
+              });
+              if (updatedQualityLecteurs.length >= 25) {
+                await flushQualityBatch();
+              }
               this.log('success', 'quality', `${lecteur.fournisseur} → ${bestQuality}`);
             }
           }
@@ -1415,6 +1454,7 @@ class RobotManager {
 
     try {
       await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      await flushQualityBatch();
       this.log('success', 'quality', `Analyse qualité terminée : ${checked} sondé(s), ${updated} mis à jour.`);
       return { checked, updated };
     } finally {
@@ -1579,10 +1619,20 @@ class RobotManager {
 
   public async runFullSync(): Promise<{ filmsSynced: number; lecteursSynced: number; sitemapSynced: number }> {
     if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
-    this.beginTask('sync', 1);
+    const counts = getLocalCounts();
+    const grandTotal = Math.max(1, counts.films + counts.lecteurs + counts.sitemap_entries);
+    this.beginTask('sync', grandTotal);
     try {
-      const res = await fullSyncLocalToSupabase((lvl, msg) => this.log(lvl, 'sync', msg));
-      this.updateProgress(1, 1, 1, null);
+      const res = await fullSyncLocalToSupabase(
+        (lvl, msg) => this.log(lvl, 'sync', msg),
+        {
+          onProgress: (processed, total, currentItem) => {
+            this.updateProgress(processed, total, 1, currentItem);
+          },
+          waitIfPausedOrStopped: () => this.waitIfPaused(),
+        }
+      );
+      this.updateProgress(grandTotal, grandTotal, 0, null);
       return res;
     } finally {
       this.endTask();

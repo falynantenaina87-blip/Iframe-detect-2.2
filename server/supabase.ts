@@ -845,7 +845,11 @@ export async function pushSitemapBatchToSupabase(
  * Resolves remote film IDs via url_source and avoids PK/FK collisions when local SQLite and Supabase diverge.
  */
 export async function fullSyncLocalToSupabase(
-  onLog: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void
+  onLog: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void,
+  options?: {
+    onProgress?: (processed: number, total: number, currentItem: string) => void;
+    waitIfPausedOrStopped?: () => Promise<boolean>;
+  }
 ): Promise<{ filmsSynced: number; lecteursSynced: number; sitemapSynced: number }> {
   const cfg = getSupabaseConfig();
   if (!cfg.configured) {
@@ -853,6 +857,16 @@ export async function fullSyncLocalToSupabase(
   }
 
   resetRemoteStateIfNeeded(cfg.url);
+
+  const counts = getLocalCounts();
+  const grandTotal = Math.max(1, counts.films + counts.lecteurs + counts.sitemap_entries);
+  let totalProcessed = 0;
+
+  options?.onProgress?.(
+    0,
+    grandTotal,
+    `Étape 1/3 · Fiches : 0 / ${counts.films}`
+  );
 
   let filmsScanned = 0;
   let filmsUploaded = 0;
@@ -862,6 +876,7 @@ export async function fullSyncLocalToSupabase(
   const remoteIdByUrl = new Map<string, number>();
 
   while (true) {
+    if (options?.waitIfPausedOrStopped && (await options.waitIfPausedOrStopped())) break;
     const batch = db
       .prepare('SELECT * FROM films WHERE id > ? ORDER BY id ASC LIMIT 200')
       .all(lastFilmId) as unknown as FilmRecord[];
@@ -886,6 +901,12 @@ export async function fullSyncLocalToSupabase(
     }
 
     filmsScanned += batch.length;
+    totalProcessed += batch.length;
+    options?.onProgress?.(
+      totalProcessed,
+      grandTotal,
+      `Étape 1/3 · Fiches : ${filmsScanned} / ${counts.films} (+${filmsUploaded} envoyées)`
+    );
     if (filmsScanned % 2000 === 0) {
       if (typeof (globalThis as { gc?: () => void }).gc === 'function' && getRssMb() > MEMORY_GC_THRESHOLD_MB) {
         (globalThis as { gc: () => void }).gc();
@@ -901,6 +922,7 @@ export async function fullSyncLocalToSupabase(
   let lecteurErrors = 0;
   let lastLecteurId = 0;
   while (true) {
+    if (options?.waitIfPausedOrStopped && (await options.waitIfPausedOrStopped())) break;
     const batch = db
       .prepare('SELECT * FROM lecteurs WHERE id > ? ORDER BY id ASC LIMIT 250')
       .all(lastLecteurId) as unknown as LecteurRecord[];
@@ -920,6 +942,12 @@ export async function fullSyncLocalToSupabase(
     }
 
     lecteursScanned += batch.length;
+    totalProcessed += batch.length;
+    options?.onProgress?.(
+      totalProcessed,
+      grandTotal,
+      `Étape 2/3 · Lecteurs : ${lecteursScanned} / ${counts.lecteurs} (+${lecteursUploaded} envoyés)`
+    );
     if (lecteursScanned % 10000 === 0) {
       if (typeof (globalThis as { gc?: () => void }).gc === 'function' && getRssMb() > MEMORY_GC_THRESHOLD_MB) {
         (globalThis as { gc: () => void }).gc();
@@ -930,9 +958,11 @@ export async function fullSyncLocalToSupabase(
   }
   onLog('info', `Synchronisation Supabase : ${lecteursScanned} lecteurs vérifiés, ${lecteursUploaded} envoyés.`);
 
+  let sitemapScanned = 0;
   let sitemapSynced = 0;
   let lastUrl = '';
   while (true) {
+    if (options?.waitIfPausedOrStopped && (await options.waitIfPausedOrStopped())) break;
     const batch = db
       .prepare('SELECT url, lastmod FROM sitemap_entries WHERE url > ? ORDER BY url ASC LIMIT 500')
       .all(lastUrl) as Array<{ url: string; lastmod: string | null }>;
@@ -944,6 +974,13 @@ export async function fullSyncLocalToSupabase(
     } catch (err) {
       onLog('warn', `Lot sitemap ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
     }
+    sitemapScanned += batch.length;
+    totalProcessed += batch.length;
+    options?.onProgress?.(
+      totalProcessed,
+      grandTotal,
+      `Étape 3/3 · Sitemap : ${sitemapScanned} / ${counts.sitemap_entries}`
+    );
     await yieldEventLoop();
   }
 
