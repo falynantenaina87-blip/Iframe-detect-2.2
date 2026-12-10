@@ -606,10 +606,20 @@ function extractMadaraMangaId($: cheerio.CheerioAPI, html: string): string | nul
 
 export function extractPlayersFromHtml(html: string, pageUrl: string): ExtractedMediaResult {
   const $ = cheerio.load(html);
-  const rawTitle =
-    $('meta[property="og:title"]').attr('content') ||
+  const ogTitle = ($('meta[property="og:title"]').attr('content') || '').trim();
+  const h1Title = (
+    $('#chapter-heading').first().text() ||
+    $('.post-title h1').first().text() ||
     $('h1').first().text() ||
-    $('title').first().text() ||
+    ''
+  ).trim();
+  const docTitle = ($('title').first().text() || '').trim();
+  const h1IsUsable = Boolean(h1Title && !/^(?:voiranime|accueil|home)$/i.test(h1Title));
+  const ogHasSeoPrefix = /^(?:regarder|voir|visionner|streaming|t[eé]l[eé]charger|watch)\b/i.test(ogTitle);
+  const rawTitle =
+    (h1IsUsable && (!ogTitle || ogHasSeoPrefix) ? h1Title : ogTitle) ||
+    (h1IsUsable ? h1Title : '') ||
+    docTitle ||
     '';
   const metaDesc =
     $('meta[name="description"]').attr('content') ||

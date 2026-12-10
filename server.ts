@@ -295,11 +295,12 @@ app.post('/api/robots/zero-lecteurs/start', (req, res) => {
   const mediaType = req.body?.mediaType === 'all' ? 'all' : 'anime';
   const includeEmptySitemap = req.body?.includeEmptySitemap !== undefined ? Boolean(req.body.includeEmptySitemap) : true;
   const checkSupabase = req.body?.checkSupabase !== undefined ? Boolean(req.body.checkSupabase) : true;
+  const autoContinue = req.body?.autoContinue !== undefined ? Boolean(req.body.autoContinue) : true;
   const concurrency = req.body?.concurrency !== undefined ? Number(req.body.concurrency) : undefined;
   const delayMs = req.body?.delayMs !== undefined ? Number(req.body.delayMs) : undefined;
 
   void robotManager
-    .runZeroLecteursScan({ mediaType, includeEmptySitemap, checkSupabase, concurrency, delayMs })
+    .runZeroLecteursScan({ mediaType, includeEmptySitemap, checkSupabase, autoContinue, concurrency, delayMs })
     .catch((err) => {
       robotManager.log('error', 'zero_lecteurs', err instanceof Error ? err.message : 'Erreur réanalyse 0 lecteur');
     });

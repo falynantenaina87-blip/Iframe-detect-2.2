@@ -127,6 +127,7 @@ export function RobotsTab({
   const [zeroMediaType, setZeroMediaType] = useState<'anime' | 'all'>('anime');
   const [zeroIncludeSitemap, setZeroIncludeSitemap] = useState(true);
   const [zeroCheckSupabase, setZeroCheckSupabase] = useState(true);
+  const [zeroAutoContinue, setZeroAutoContinue] = useState(true);
   const [zeroDetecting, setZeroDetecting] = useState(false);
   const [zeroSummary, setZeroSummary] = useState<ZeroLecteursSummary | null>(null);
   const [zeroError, setZeroError] = useState<string | null>(null);
@@ -264,6 +265,7 @@ export function RobotsTab({
         mediaType: zeroMediaType,
         includeEmptySitemap: zeroIncludeSitemap,
         checkSupabase: supabaseConfigured && zeroCheckSupabase,
+        autoContinue: zeroAutoContinue,
       });
     } catch (err) {
       setZeroError(err instanceof Error ? err.message : 'Impossible de lancer la réanalyse.');
@@ -423,7 +425,7 @@ export function RobotsTab({
                 <Activity className="h-4 w-4 text-blue-400" aria-hidden="true" />
                 <span>
                   Robot actif :{' '}
-                  {runtime.activeRobot === 'zero_lecteurs' ? 'Réanalyse 0 lecteur' : runtime.activeRobot}
+                  {runtime.activeRobot === 'zero_lecteurs' ? 'Réanalyse 0 lecteur (vagues auto)' : runtime.activeRobot}
                 </span>
                 {runtime.paused && <span className="text-xs text-amber-400">· En pause</span>}
               </div>
@@ -1059,6 +1061,16 @@ export function RobotsTab({
               <span>Vérifier aussi Supabase (distant)</span>
             </label>
           )}
+
+          <label className="inline-flex cursor-pointer items-center gap-2">
+            <input
+              type="checkbox"
+              checked={zeroAutoContinue}
+              onChange={(e) => setZeroAutoContinue(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-slate-600 bg-[#0B0F17] text-amber-600"
+            />
+            <span>Enchaînement auto toutes les 3 000 fiches (côté serveur, continue sans connexion)</span>
+          </label>
         </div>
 
         {zeroError && (

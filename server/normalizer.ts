@@ -148,6 +148,51 @@ export function normalizeServerName(
   return `Lecteur ${index + 1} · ${provider}`;
 }
 
+export function cleanSeoTitle(raw: string): string {
+  let s = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+
+  // 1. Strip leading SEO phrases (strict word boundaries + whitespace so titles like "Re:Zero" or "Regard" are never touched)
+  const leadingRe =
+    /^(?:(?:regarder|visionner)\s+(?:gratuitement\s+|en\s+ligne\s+|en\s+streaming\s+|l['’]anim[eé]\s+|la\s+s[eé]rie\s+|le\s+film\s+|les\s+[eé]pisodes?\s+de\s+)*|voir\s+(?:gratuitement\s+|en\s+ligne\s+|en\s+streaming\s+|l['’]anim[eé]\s+|la\s+s[eé]rie\s+|le\s+film\s+|les\s+[eé]pisodes?\s+de\s+)+|(?:en\s+)?streaming\s+(?:gratuit(?:ement)?\s+)?|t[eé]l[eé]charger\s+(?:gratuitement\s+)?|(?:watch|stream)\s+(?:free\s+|online\s+)+|(?:voiranime(?:\.[a-z]{2,6})?|anime-?sama|vostfree|neko-?sama)\s*[:\-–—|]+\s*)/i;
+
+  for (let i = 0; i < 4; i++) {
+    const next = s
+      .replace(leadingRe, '')
+      .replace(/^(?:l['’]anim[eé]|les\s+[eé]pisodes?\s+de|la\s+s[eé]rie)\s+/i, '')
+      .replace(/^[:\-–—|]+\s*/, '')
+      .trim();
+    if (!next || next === s) break;
+    s = next;
+  }
+
+  // 2. Strip trailing SEO / site / quality / streaming phrases iteratively
+  const trailingPatterns = [
+    /\s*\|\s*[^|]+$/,
+    /\s*(?:[-–—|]+\s*|\bsur\s+)(?:voiranime(?:\.[a-z]{2,6})?|voir(?:\.{2,3})?|anime-?sama|vostfree|neko-?sama|otakufr|french-?stream|ianime)(?:\b.*|\.{2,3}|$)/i,
+    /\s*(?:[-–—|]+\s*)?(?:\ben\s+)?streaming(?:\s+(?:vf|vostfr|vosta|multi|vo|gratuit(?:ement)?|full\s*hd|hd|en\s+ligne))*\s*$/i,
+    /\s*(?:[-–—|]+\s*)?(?:\ben\s+ligne|gratuitement|gratuit)\s*$/i,
+    /\s*(?:[-–—|]+\s*)?(?:\ben\s+)?(?:full\s*hd|ultra\s*hd|1080p|720p|4k|uhd)\s*$/i,
+    /\s*(?:[-–—|]+\s*)?\ben\s+hd\s*$/i,
+    /\s*[-–—|]+\s*hd\s*$/i,
+    /\s*\(\s*(?:full\s*hd|ultra\s*hd|hd|1080p|720p|4k)\s*\)\s*$/i,
+    /\s*[-–—|:]+\s*$/,
+  ];
+
+  for (let pass = 0; pass < 6; pass++) {
+    const before = s;
+    for (const re of trailingPatterns) {
+      const candidate = s.replace(re, '').trim();
+      if (candidate) {
+        s = candidate;
+      }
+    }
+    if (s === before) break;
+  }
+
+  return s.replace(/\s+/g, ' ').trim();
+}
+
 export function normalizeMediaMetadata(
   urlSource: string,
   rawTitle: string,
@@ -171,6 +216,8 @@ export function normalizeMediaMetadata(
     urlPathname = urlSource;
   }
 
+  const seoCleanedTitle = cleanSeoTitle(rawTitle);
+  const workingTitle = seoCleanedTitle || rawTitle;
   const combined = `${urlPathname} ${rawTitle} ${contextText}`.toLowerCase();
 
   // Detect episode & season from URL or title
@@ -178,15 +225,15 @@ export function normalizeMediaMetadata(
   let episode = 0;
 
   const sxeMatch =
-    `${rawTitle} ${urlPathname}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
-    `${rawTitle} ${urlPathname}`.match(/(\d{1,2})x(\d{1,4})/i);
+    `${workingTitle} ${urlPathname}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
+    `${workingTitle} ${urlPathname}`.match(/(\d{1,2})x(\d{1,4})/i);
 
   if (sxeMatch) {
     saison = parseInt(sxeMatch[1], 10);
     episode = parseInt(sxeMatch[2], 10);
   } else {
-    const seasonOnly = `${rawTitle} ${urlPathname}`.match(/\b(?:s(?:aison|eason)[\s._/-]*(\d{1,2})|s(\d{1,2}))\b/i);
-    const epOnly = `${rawTitle} ${urlPathname}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
+    const seasonOnly = `${workingTitle} ${urlPathname}`.match(/\b(?:s(?:aison|eason)[\s._/-]*(\d{1,2})|s(\d{1,2}))\b/i);
+    const epOnly = `${workingTitle} ${urlPathname}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
     if (seasonOnly) saison = parseInt(seasonOnly[1] || seasonOnly[2], 10);
     if (epOnly) {
       episode = parseInt(epOnly[1], 10);
@@ -194,9 +241,9 @@ export function normalizeMediaMetadata(
     } else {
       // French streaming anime/episode convention: "... - 01 VOSTFR", "...-01-vostfr/", "...-125-vf"
       const trailingEp =
-        rawTitle.match(/[-–:\s]+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\b/i) ||
+        workingTitle.match(/[-–:\s]+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\b/i) ||
         urlPathname.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:\/|$)/i) ||
-        rawTitle.match(/[-–:]\s*(\d{1,4})\s*$/);
+        workingTitle.match(/[-–:]\s*(\d{1,4})\s*$/);
       if (trailingEp) {
         const num = parseInt(trailingEp[1], 10);
         // Guard against treating a release year (1920..2035) as an episode number
@@ -232,10 +279,8 @@ export function normalizeMediaMetadata(
   const tmdbMatch = `${contextText}`.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)|tmdb[_-]?id["':=\s]+(\d+)/i);
   const tmdb_id = tmdbMatch ? (tmdbMatch[1] || tmdbMatch[2]) : null;
 
-  // Clean title (preserve episode number & language clarity, remove site suffixes like "| Voiranime")
-  let cleanTitle = rawTitle
-    .replace(/\s*\|\s*[^|]+$/, '')
-    .replace(/\s*-\s*(?:streaming|regarder|voir|gratuit|hd)\b.*$/i, '')
+  // Clean title (remove SEO/site prefixes & suffixes, keep episode number & language when episode page)
+  let cleanTitle = cleanSeoTitle(workingTitle)
     .replace(/\s*-\s*\d{1,4}\s*$/i, (full, offset, str) => {
       // Strip duplicate trailing "- 01" when "01 VOSTFR" is already in the title (e.g., "Title - 01 VOSTFR - 01")
       return /\d+\s*(?:vostfr|vf|vosta|multi)/i.test(str.slice(0, offset)) ? '' : full;
@@ -248,17 +293,28 @@ export function normalizeMediaMetadata(
     cleanTitle = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
-  // Series base title (remove episode/season/lang suffixes so all episodes group under one clean titre_serie)
+  // Series base title (pure title for TMDB poster matching & catalog grouping: no SEO, no episode, no (VF)/(VOSTFR))
   let titre_serie = cleanTitle
     .replace(/\s*[-–:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
     .replace(/\s*[-–:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
     .replace(/\s*[-–:]\s*\d{1,4}\s*(?:vostfr|vf|vosta|multi|vo)?\s*$/i, '')
     .replace(/\s*[-–:]?\s*s(?:aison|eason)\s*\d{1,2}\s*$/i, '')
+    .replace(/\s*\(\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*\)\s*$/i, '')
     .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
     .replace(/\s*\(\d{4}\)\s*$/, '')
     .trim();
 
+  titre_serie = cleanSeoTitle(titre_serie)
+    .replace(/\s*\(\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*\)\s*$/i, '')
+    .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
+    .trim();
+
   if (!titre_serie) titre_serie = cleanTitle;
+
+  // For overview / non-episode anime pages, remove trailing language tag "(VF)"/"VOSTFR" from titre too so it's pure
+  if (media_type === 'anime' && saison === 0 && episode === 0) {
+    cleanTitle = titre_serie;
+  }
 
   const code_episode = saison > 0 || episode > 0 ? `S${pad2(saison || 1)}E${pad2(episode)}` : '';
   const slug = slugify(`${titre_serie}${code_episode ? `-${code_episode}` : ''}`) || 'media';

@@ -516,14 +516,18 @@ export async function fetchRemoteZeroLecteurFilms(options: {
   mediaType?: 'anime' | 'all';
   limit?: number;
   maxScan?: number;
+  startAfterId?: number;
 } = {}): Promise<{
   zeroFilms: ZeroLecteursSampleItem[];
   withLecteursCount: number;
   totalScanned: number;
+  nextAfterId: number;
+  hasMore: boolean;
 }> {
   const cfg = getSupabaseConfig();
+  const initialLastId = Math.max(0, options.startAfterId ?? 0);
   if (!cfg.configured) {
-    return { zeroFilms: [], withLecteursCount: 0, totalScanned: 0 };
+    return { zeroFilms: [], withLecteursCount: 0, totalScanned: 0, nextAfterId: initialLastId, hasMore: false };
   }
 
   const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
@@ -532,7 +536,8 @@ export async function fetchRemoteZeroLecteurFilms(options: {
   const zeroFilms: ZeroLecteursSampleItem[] = [];
   let withLecteursCount = 0;
   let totalScanned = 0;
-  let lastId = 0;
+  let lastId = initialLastId;
+  let hitEndOfTable = false;
   let supportsEmbeddedLimit = true;
   let supportsEmbeddedLecteurs = true;
   const typeFilter = mediaType === 'anime' ? '&media_type=eq.anime' : '';
@@ -563,7 +568,10 @@ export async function fetchRemoteZeroLecteurFilms(options: {
           url_source?: string;
           lecteurs?: Array<{ id?: number }>;
         }>;
-        if (!Array.isArray(rows) || rows.length === 0) break;
+        if (!Array.isArray(rows) || rows.length === 0) {
+          hitEndOfTable = true;
+          break;
+        }
         lastId = Number(rows[rows.length - 1].id || lastId);
         totalScanned += rows.length;
         for (const r of rows) {
@@ -586,7 +594,10 @@ export async function fetchRemoteZeroLecteurFilms(options: {
             }
           }
         }
-        if (rows.length < 200) break;
+        if (rows.length < 200) {
+          hitEndOfTable = true;
+          break;
+        }
         await yieldEventLoop();
         continue;
       } else {
@@ -608,7 +619,10 @@ export async function fetchRemoteZeroLecteurFilms(options: {
       code_episode?: string;
       url_source?: string;
     }>;
-    if (!Array.isArray(fRows) || fRows.length === 0) break;
+    if (!Array.isArray(fRows) || fRows.length === 0) {
+      hitEndOfTable = true;
+      break;
+    }
     lastId = Number(fRows[fRows.length - 1].id || lastId);
     totalScanned += fRows.length;
     const ids = fRows.map((r) => Number(r.id)).filter((id) => Number.isFinite(id) && id > 0);
@@ -634,11 +648,20 @@ export async function fetchRemoteZeroLecteurFilms(options: {
         });
       }
     }
-    if (fRows.length < 150) break;
+    if (fRows.length < 150) {
+      hitEndOfTable = true;
+      break;
+    }
     await yieldEventLoop();
   }
 
-  return { zeroFilms, withLecteursCount, totalScanned };
+  return {
+    zeroFilms,
+    withLecteursCount,
+    totalScanned,
+    nextAfterId: lastId,
+    hasMore: !hitEndOfTable && totalScanned > 0,
+  };
 }
 
 const SUPABASE_FETCH_TIMEOUT_MS = 30000;

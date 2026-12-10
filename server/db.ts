@@ -977,43 +977,64 @@ export function getZeroLecteursSummary(options: {
   };
 }
 
-export function getZeroLecteursTargetUrls(options: {
+export function getZeroLecteursWaveBatch(options: {
   mediaType?: 'anime' | 'all';
   includeEmptySitemap?: boolean;
   limit?: number;
-} = {}): Array<{ url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> {
+  afterFilmId?: number;
+  afterSitemapUrl?: string;
+} = {}): {
+  items: Array<{ id?: number; url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }>;
+  nextAfterFilmId: number;
+  nextAfterSitemapUrl: string;
+  filmsPhaseDone: boolean;
+  sitemapPhaseDone: boolean;
+} {
   const mediaType = options.mediaType === 'all' ? 'all' : 'anime';
   const includeEmptySitemap = options.includeEmptySitemap !== false;
-  const limit = Math.min(5000, Math.max(1, options.limit ?? 1000));
+  const limit = Math.min(5000, Math.max(1, options.limit ?? 3000));
+  const afterFilmId = Math.max(0, options.afterFilmId ?? 0);
+  let nextAfterFilmId = afterFilmId;
+  let nextAfterSitemapUrl = options.afterSitemapUrl ?? '';
+  let filmsPhaseDone = false;
+  let sitemapPhaseDone = !includeEmptySitemap;
   const filmScopeWhere = mediaType === 'anime' ? `f.media_type = 'anime'` : '1 = 1';
 
-  const result: Array<{ url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> = [];
+  const items: Array<{ id?: number; url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> = [];
   const seenKeys = new Set<string>();
 
   const filmRows = db
     .prepare(
       `
-      SELECT f.url_source, f.lastmod, f.titre
+      SELECT f.id, f.url_source, f.lastmod, f.titre
       FROM films f
       WHERE ${filmScopeWhere}
+        AND f.id > ?
         AND NOT EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id)
-      ORDER BY f.titre_serie COLLATE NOCASE ASC, f.saison ASC, f.episode ASC, f.id ASC
+      ORDER BY f.id ASC
       LIMIT ?
     `
     )
-    .all(limit) as Array<{ url_source: string; lastmod: string | null; titre: string }>;
+    .all(afterFilmId, limit) as Array<{ id: number; url_source: string; lastmod: string | null; titre: string }>;
+
+  if (filmRows.length < limit) {
+    filmsPhaseDone = true;
+  }
 
   for (const r of filmRows) {
+    if (Number(r.id) > nextAfterFilmId) {
+      nextAfterFilmId = Number(r.id);
+    }
     const clean = (r.url_source || '').trim();
     if (!clean) continue;
     const key = clean.replace(/\/+$/, '');
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
-    result.push({ url: clean, lastmod: r.lastmod, source: 'films', titre: r.titre });
+    items.push({ id: Number(r.id), url: clean, lastmod: r.lastmod, source: 'films', titre: r.titre });
   }
 
-  if (includeEmptySitemap && result.length < limit) {
-    const remaining = limit - result.length;
+  if (includeEmptySitemap && items.length < limit) {
+    const remaining = limit - items.length;
     const emptySitemapWhere = buildEmptySitemapCondition(mediaType);
     const smRows = db
       .prepare(
@@ -1021,30 +1042,57 @@ export function getZeroLecteursTargetUrls(options: {
         SELECT s.url, s.lastmod
         FROM sitemap_entries s
         WHERE ${emptySitemapWhere}
+          AND s.url > ?
           AND NOT EXISTS (
             SELECT 1 FROM films f2
             JOIN lecteurs l2 ON l2.film_id = f2.id
             WHERE f2.url_source IN (s.url, rtrim(s.url, '/'), rtrim(s.url, '/') || '/')
           )
-        ORDER BY
-          CASE WHEN length(rtrim(s.url, '/')) - length(replace(rtrim(s.url, '/'), '/', '')) >= 5 THEN 0 ELSE 1 END ASC,
-          s.discovered_at ASC
+        ORDER BY s.url ASC
         LIMIT ?
       `
       )
-      .all(remaining) as Array<{ url: string; lastmod: string | null }>;
+      .all(nextAfterSitemapUrl, remaining) as Array<{ url: string; lastmod: string | null }>;
+
+    if (smRows.length < remaining) {
+      sitemapPhaseDone = true;
+    }
 
     for (const r of smRows) {
+      if (r.url > nextAfterSitemapUrl) {
+        nextAfterSitemapUrl = r.url;
+      }
       const clean = (r.url || '').trim();
       if (!clean) continue;
       const key = clean.replace(/\/+$/, '');
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
-      result.push({ url: clean, lastmod: r.lastmod, source: 'sitemap' });
+      items.push({ url: clean, lastmod: r.lastmod, source: 'sitemap' });
     }
   }
 
-  return result;
+  return {
+    items,
+    nextAfterFilmId,
+    nextAfterSitemapUrl,
+    filmsPhaseDone,
+    sitemapPhaseDone,
+  };
+}
+
+export function getZeroLecteursTargetUrls(options: {
+  mediaType?: 'anime' | 'all';
+  includeEmptySitemap?: boolean;
+  limit?: number;
+  afterFilmId?: number;
+  afterSitemapUrl?: string;
+} = {}): Array<{ url: string; lastmod: string | null; source: 'films' | 'sitemap'; titre?: string }> {
+  return getZeroLecteursWaveBatch(options).items.map(({ url, lastmod, source, titre }) => ({
+    url,
+    lastmod,
+    source,
+    ...(titre !== undefined ? { titre } : {}),
+  }));
 }
 
 // --- Catalogue Queries (100 / page server-side) ---

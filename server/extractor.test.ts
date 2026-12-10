@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  cleanSeoTitle,
   normalizeLanguage,
   normalizeMediaMetadata,
   normalizeProvider,
@@ -52,6 +53,47 @@ test('normalizeMediaMetadata detects film, serie, anime and cle_tri', () => {
   assert.equal(anime.saison, 1);
   assert.equal(anime.episode, 12);
   assert.equal(anime.code_episode, 'S01E12');
+
+  // SEO wrapper cleaning (Voiranime / French streaming sites) without corrupting real title words
+  assert.equal(cleanSeoTitle('regarder gratuitement One Piece full HD sur Voiranime'), 'One Piece');
+  assert.equal(cleanSeoTitle('Regarder gratuitement One Piece en full HD sur Voiranime.cx'), 'One Piece');
+  assert.equal(cleanSeoTitle('Regarder gratuitement Naruto (VF) en HD- Voiranime'), 'Naruto (VF)');
+  assert.equal(cleanSeoTitle('Re:Zero kara Hajimeru Isekai Seikatsu'), 'Re:Zero kara Hajimeru Isekai Seikatsu');
+  assert.equal(cleanSeoTitle('Regard'), 'Regard');
+
+  const seoOverview = normalizeMediaMetadata(
+    'https://voiranime.example/anime/one-piece/',
+    'Regarder gratuitement One Piece en full HD sur Voiranime',
+    ''
+  );
+  assert.equal(seoOverview.media_type, 'anime');
+  assert.equal(seoOverview.titre, 'One Piece');
+  assert.equal(seoOverview.titre_serie, 'One Piece');
+
+  const seoVfOverview = normalizeMediaMetadata(
+    'https://voiranime.example/anime/naruto-vf/',
+    'Regarder gratuitement Naruto (VF) en HD- Voiranime',
+    ''
+  );
+  assert.equal(seoVfOverview.titre, 'Naruto');
+  assert.equal(seoVfOverview.titre_serie, 'Naruto');
+
+  const seoEpisode = normalizeMediaMetadata(
+    'https://voiranime.example/anime/one-piece/one-piece-1122-vostfr/',
+    'Regarder gratuitement One Piece - 1122 VOSTFR en Full HD sur Voiranime',
+    ''
+  );
+  assert.equal(seoEpisode.titre_serie, 'One Piece');
+  assert.equal(seoEpisode.episode, 1122);
+  assert.equal(seoEpisode.code_episode, 'S01E1122');
+
+  const rezero = normalizeMediaMetadata(
+    'https://voiranime.example/anime/re-zero/',
+    'Re:Zero kara Hajimeru Isekai Seikatsu',
+    ''
+  );
+  assert.equal(rezero.titre, 'Re:Zero kara Hajimeru Isekai Seikatsu');
+  assert.equal(rezero.titre_serie, 'Re:Zero kara Hajimeru Isekai Seikatsu');
 });
 
 test('normalizeProvider, language, quality, and deterministic sort', () => {
@@ -761,6 +803,67 @@ test('post-deployment hydration skips already-indexed animes and trailing-slash 
         globalThis.fetch = origFetch2;
         delete process.env.SUPABASE_URL;
         delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      }
+
+      // Verify keyset pagination across waves (never repeats still-empty items or equipped items)
+      const wave1 = dbMod.getZeroLecteursWaveBatch({ mediaType: 'anime', includeEmptySitemap: true, limit: 1 });
+      assert.equal(wave1.items.length, 1);
+      assert.equal(wave1.items[0].url, 'https://source1.test/anime/bleach/bleach-01-vostfr/');
+      const wave2 = dbMod.getZeroLecteursWaveBatch({
+        mediaType: 'anime',
+        includeEmptySitemap: true,
+        limit: 1,
+        afterFilmId: wave1.nextAfterFilmId,
+        afterSitemapUrl: wave1.nextAfterSitemapUrl,
+      });
+      assert.equal(wave2.items.length, 1);
+      assert.equal(wave2.items[0].url, 'https://source1.test/anime/bleach/bleach-02-vostfr/');
+      const wave3 = dbMod.getZeroLecteursWaveBatch({
+        mediaType: 'anime',
+        includeEmptySitemap: true,
+        limit: 1,
+        afterFilmId: wave2.nextAfterFilmId,
+        afterSitemapUrl: wave2.nextAfterSitemapUrl,
+      });
+      assert.equal(wave3.items.length, 0);
+      assert.equal(wave3.filmsPhaseDone, true);
+      assert.equal(wave3.sitemapPhaseDone, true);
+
+      // Verify multi-wave autoContinue chains waves server-side automatically without looping on stillEmpty
+      const origFetch3 = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const u = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+        if (u.includes('bleach-01-vostfr')) {
+          return new Response(
+            `<html><head><title>Bleach - 01 VOSTFR</title></head><body><iframe src="https://vidmoly.test/embed-bleach01.html"></iframe></body></html>`,
+            { status: 200, headers: { 'content-type': 'text/html' } }
+          );
+        }
+        return new Response(`<html><head><title>Bleach - 02 VOSTFR</title></head><body><div>Aucun lecteur</div></body></html>`, {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }) as typeof fetch;
+
+      try {
+        const robotsMod = await import('./robots.ts');
+        const resScan = await robotsMod.robotManager.runZeroLecteursScan({
+          mediaType: 'anime',
+          includeEmptySitemap: true,
+          checkSupabase: false,
+          autoContinue: true,
+          waveSize: 1,
+          waveCooldownMs: 5,
+          concurrency: 1,
+          delayMs: 0,
+        });
+        assert.equal(resScan.wavesCompleted, 2);
+        assert.equal(resScan.processed, 2);
+        assert.equal(resScan.repaired, 1);
+        assert.equal(resScan.stillEmpty, 1);
+        assert.equal(resScan.skippedWithLecteurs >= 2, true);
+      } finally {
+        globalThis.fetch = origFetch3;
       }
     });
 
