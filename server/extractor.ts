@@ -464,6 +464,60 @@ export function discoverEpisodeUrlsFromHtml(html: string, pageUrl: string): stri
   return Array.from(discovered);
 }
 
+export function extractSeriesRootPath(pageUrl: string): string | null {
+  try {
+    const parsed = new URL(pageUrl);
+    const cleanSegments = parsed.pathname.split('/').filter(Boolean);
+    if (
+      cleanSegments.length >= 2 &&
+      /^(?:animes?|series?|mangas?|films?|drama|cartoons?)$/i.test(cleanSegments[0])
+    ) {
+      return `/${cleanSegments[0]}/${cleanSegments[1]}/`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function filterSameSeriesUrls(seedUrl: string, candidateUrls: string[]): string[] {
+  let seedParsed: URL;
+  try {
+    seedParsed = new URL(seedUrl);
+  } catch {
+    return Array.from(new Set(candidateUrls));
+  }
+
+  const seedHost = seedParsed.hostname.toLowerCase();
+  const rootPath = extractSeriesRootPath(seedParsed.href);
+  const rootPathLower = rootPath ? rootPath.toLowerCase() : null;
+  const seedNoSlash = seedParsed.pathname.replace(/\/+$/, '').toLowerCase();
+  const rootNoSlash = rootPathLower ? rootPathLower.replace(/\/+$/, '') : null;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidateUrls) {
+    try {
+      const u = new URL(raw, seedParsed.href);
+      if (u.hostname.toLowerCase() !== seedHost) continue;
+      u.hash = '';
+      const pathLower = u.pathname.toLowerCase();
+      const pathNoSlash = pathLower.replace(/\/+$/, '');
+      if (!pathNoSlash || pathNoSlash === seedNoSlash) continue;
+      if (rootPathLower && rootNoSlash) {
+        if (!pathLower.startsWith(rootPathLower) || pathNoSlash === rootNoSlash) continue;
+      }
+      if (!seen.has(u.href)) {
+        seen.add(u.href);
+        out.push(u.href);
+      }
+    } catch {
+      // Ignore malformed URL
+    }
+  }
+  return out;
+}
+
 /**
  * Extracts anime/series listing & directory links from a homepage or catalogue page
  * (e.g. /liste-danimes/, /nouveaux-ajouts/, /anime/<slug>/).

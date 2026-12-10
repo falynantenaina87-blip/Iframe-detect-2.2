@@ -202,6 +202,39 @@ app.post('/api/robots/extractor/start', (req, res) => {
   res.json({ started: true });
 });
 
+// Targeted Single-Anime Extraction (URL or local title/slug)
+app.post('/api/robots/extract-anime', (req, res) => {
+  if (robotManager.isHydrating()) {
+    res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
+    return;
+  }
+  if (robotManager.getStatus().running) {
+    res.status(409).json({ error: 'Un robot est déjà actif.' });
+    return;
+  }
+
+  const query = String(req.body?.query ?? req.body?.url ?? '').trim();
+  if (!query) {
+    res.status(400).json({ error: 'Veuillez saisir l’URL ou le nom de l’animé.' });
+    return;
+  }
+
+  if (/^https?:\/\//i.test(query) && !isDemoUrl(query)) {
+    try {
+      validateExternalUrl(query);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'URL invalide.' });
+      return;
+    }
+  }
+
+  const forceRescan = Boolean(req.body?.forceRescan);
+  void robotManager.runSingleAnimeExtraction(query, { forceRescan }).catch((err) => {
+    robotManager.log('error', 'extractor', err instanceof Error ? err.message : 'Erreur scan animé');
+  });
+  res.json({ started: true });
+});
+
 // Robot 3: Non-destructive Link Availability Check
 app.post('/api/robots/health/start', (req, res) => {
   if (robotManager.getStatus().running) {

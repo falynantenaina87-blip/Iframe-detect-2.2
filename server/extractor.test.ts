@@ -12,6 +12,7 @@ import {
   discoverDirectoryLinksFromHtml,
   discoverEpisodeUrlsFromHtml,
   extractPlayersFromHtml,
+  filterSameSeriesUrls,
   filterSitemapEntries,
   parseHlsResolution,
   parseSitemapXml,
@@ -409,6 +410,16 @@ test('Madara episode & overview pages discover all episodes, all 7 hosts, and di
     'https://source1.test/anime/red-river/red-river-01-vostfr/',
     'https://source1.test/anime/red-river/red-river-23-vostfr/',
   ]);
+
+  const filteredSeries = filterSameSeriesUrls('https://source1.test/anime/red-river/', [
+    'https://source1.test/anime/red-river/',
+    'https://source1.test/anime/red-river/red-river-01-vostfr/',
+    'https://source1.test/anime/other-anime/other-01-vostfr/',
+    'https://other.test/anime/red-river/red-river-02-vostfr/',
+  ]);
+  assert.deepEqual(filteredSeries, [
+    'https://source1.test/anime/red-river/red-river-01-vostfr/',
+  ]);
 });
 
 test('post-deployment hydration skips already-indexed animes and trailing-slash variants', async () => {
@@ -626,6 +637,13 @@ test('post-deployment hydration skips already-indexed animes and trailing-slash 
       delete process.env.SUPABASE_URL;
       delete process.env.SUPABASE_SERVICE_ROLE_KEY;
     }
+
+    // Verify targeted single-anime local search and lecteurs check
+    assert.equal(dbMod.isUrlAlreadyInFilmsWithLecteurs('https://source1.test/anime/red-river/red-river-01-vostfr/'), true);
+    assert.equal(dbMod.isUrlAlreadyInFilmsWithLecteurs('https://source1.test/anime/red-river/red-river-03-vostfr/'), false);
+    const rrUrls = dbMod.findAnimeUrlsInLocalDb('Red River');
+    assert.equal(rrUrls.includes('https://source1.test/anime/red-river/red-river-01-vostfr/'), true);
+    assert.equal(rrUrls.includes('https://source1.test/anime/red-river/red-river-03-vostfr/'), true);
 
     dbMod.db.close();
   } finally {

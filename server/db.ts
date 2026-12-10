@@ -544,6 +544,85 @@ export function isUrlAlreadyInFilms(rawUrl: string): boolean {
   return Boolean(row?.found);
 }
 
+export function isUrlAlreadyInFilmsWithLecteurs(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  const noSlash = trimmed.replace(/\/+$/, '');
+  const withSlash = `${noSlash}/`;
+  const row = db
+    .prepare(
+      `SELECT 1 AS found
+       FROM films f
+       WHERE f.url_source IN (?, ?, ?)
+         AND EXISTS (SELECT 1 FROM lecteurs l WHERE l.film_id = f.id)
+       LIMIT 1`
+    )
+    .get(trimmed, noSlash, withSlash) as { found?: number } | undefined;
+  return Boolean(row?.found);
+}
+
+function escapeSqlLike(raw: string): string {
+  return raw.replace(/[\\%_]/g, '\\$&');
+}
+
+export function findAnimeUrlsInLocalDb(query: string, limit = 2000): string[] {
+  const trimmed = (query || '').trim().toLowerCase();
+  if (!trimmed) return [];
+
+  const titlePattern = `%${escapeSqlLike(trimmed)}%`;
+  const slugNormalized = trimmed
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '%')
+    .replace(/^%+|%+$/g, '');
+  const slugPattern = slugNormalized ? `%${slugNormalized}%` : titlePattern;
+
+  const urlByKey = new Map<string, string>();
+
+  const addUrl = (u: string | null | undefined) => {
+    const clean = (u || '').trim();
+    if (!clean) return;
+    const key = clean.replace(/\/+$/, '');
+    const existing = urlByKey.get(key);
+    if (!existing) {
+      urlByKey.set(key, clean);
+    } else if (!existing.endsWith('/') && clean.endsWith('/')) {
+      urlByKey.set(key, clean);
+    }
+  };
+
+  // Prefer URLs from sitemap_entries matching the slug first (includes unextracted episodes)
+  const smRows = db
+    .prepare(
+      `SELECT url FROM sitemap_entries
+       WHERE lower(url) LIKE ? ESCAPE '\\'
+       ORDER BY (length(rtrim(url, '/')) - length(replace(rtrim(url, '/'), '/', ''))) DESC, url ASC
+       LIMIT ?`
+    )
+    .all(slugPattern, limit) as Array<{ url: string }>;
+
+  for (const r of smRows) addUrl(r.url);
+
+  if (urlByKey.size < limit) {
+    const remaining = limit - urlByKey.size;
+    const filmRows = db
+      .prepare(
+        `SELECT url_source FROM films
+         WHERE lower(titre_serie) LIKE ? ESCAPE '\\'
+            OR lower(titre) LIKE ? ESCAPE '\\'
+            OR lower(slug) LIKE ? ESCAPE '\\'
+            OR lower(url_source) LIKE ? ESCAPE '\\'
+         ORDER BY saison ASC, episode ASC, id ASC
+         LIMIT ?`
+      )
+      .all(titlePattern, titlePattern, slugPattern, slugPattern, remaining) as Array<{ url_source: string }>;
+
+    for (const r of filmRows) addUrl(r.url_source);
+  }
+
+  return Array.from(urlByKey.values()).slice(0, limit);
+}
+
 export function markExistingFilmsAsScanned(): number {
   const info = db
     .prepare(

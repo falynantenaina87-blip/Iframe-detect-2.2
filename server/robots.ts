@@ -10,6 +10,7 @@ import type {
 import {
   addNotification,
   db,
+  findAnimeUrlsInLocalDb,
   getAutopilotConfig,
   getLocalCounts,
   getPendingUrlsCount,
@@ -20,6 +21,7 @@ import {
   insertSitemapEntriesBatch,
   invalidateStatsCache,
   isUrlAlreadyInFilms,
+  isUrlAlreadyInFilmsWithLecteurs,
   markExistingFilmsAsScanned,
   markSitemapEntriesBatchExtracted,
   markSitemapEntryScanned,
@@ -35,6 +37,8 @@ import {
   discoverDirectoryLinksFromHtml,
   discoverEpisodeUrlsFromHtml,
   extractPlayersFromHtml,
+  extractSeriesRootPath,
+  filterSameSeriesUrls,
   filterSitemapEntries,
   parseHlsResolution,
   parseSitemapXml,
@@ -1245,6 +1249,270 @@ class RobotManager {
       await this.runSitemapDiscovery(sourceBaseUrl);
     }
     return this.runExtractor(options);
+  }
+
+  // --- Targeted Single-Anime Extraction (by anime/episode URL or local title/slug) ---
+  public async runSingleAnimeExtraction(
+    queryOrUrl: string,
+    options: { forceRescan?: boolean } = {}
+  ): Promise<{ processed: number; saved: number; discoveredEpisodes: number }> {
+    if (this.running) throw new Error('Un robot est déjà en cours d’exécution.');
+    if (this.hydrating) {
+      throw new Error('Restauration initiale depuis Supabase en cours — veuillez patienter avant de lancer l’extraction.');
+    }
+
+    const trimmed = (queryOrUrl || '').trim();
+    if (!trimmed) {
+      throw new Error('Veuillez saisir l’URL ou le nom d’un animé.');
+    }
+
+    const isUrlInput = /^https?:\/\//i.test(trimmed) || isDemoUrl(trimmed);
+    if (isUrlInput && !isDemoUrl(trimmed)) {
+      validateExternalUrl(trimmed);
+    }
+
+    const forceRescan = Boolean(options.forceRescan);
+    const cfg = getAutopilotConfig();
+    const profile = resolvePowerProfile(cfg.power_plan);
+    const concurrency = Math.max(1, Math.min(profile.maxConcurrency, cfg.concurrency));
+    const delayMs = Math.max(0, cfg.delay_ms);
+    const batchSize = Math.min(profile.supabaseBatchSize, 15);
+    const MAX_TARGETS = 2000;
+
+    this.beginTask('extractor', 1);
+
+    let processed = 0;
+    let saved = 0;
+    let skippedExisting = 0;
+    let discoveredEpisodes = 0;
+    let activeWorkers = 0;
+    let index = 0;
+    let memoryAborted = false;
+
+    const targets: string[] = [];
+    const seenTargetKeys = new Set<string>();
+    const syncFilmsBuffer: ReturnType<typeof upsertFilmAndLecteurs>['film'][] = [];
+    const syncLecteursBuffer: LecteurRecord[] = [];
+    let lastFlushAtMs = Date.now();
+    let flushPromise: Promise<void> = Promise.resolve();
+
+    const enqueueTarget = (url: string): boolean => {
+      if (targets.length >= MAX_TARGETS) return false;
+      const key = url.trim().replace(/\/+$/, '');
+      if (!key || seenTargetKeys.has(key)) return false;
+      seenTargetKeys.add(key);
+      targets.push(url.trim());
+      return true;
+    };
+
+    const flushSupabaseBatch = async () => {
+      if (!getSupabaseConfig().configured) {
+        syncFilmsBuffer.length = 0;
+        syncLecteursBuffer.length = 0;
+        return;
+      }
+      if (syncFilmsBuffer.length === 0 && syncLecteursBuffer.length === 0) return;
+
+      lastFlushAtMs = Date.now();
+      const filmsToPush = syncFilmsBuffer.splice(0);
+      const lecteursToPush = syncLecteursBuffer.splice(0);
+
+      flushPromise = flushPromise.then(async () => {
+        try {
+          await pushFilmsAndLecteursToSupabase(filmsToPush, lecteursToPush);
+          lastFlushAtMs = Date.now();
+        } catch (err) {
+          this.log('warn', 'extractor', `Synchro lot Supabase différée : ${err instanceof Error ? err.message : 'erreur'}`);
+          if (syncFilmsBuffer.length + filmsToPush.length <= 400) {
+            syncFilmsBuffer.unshift(...filmsToPush);
+          }
+          if (syncLecteursBuffer.length + lecteursToPush.length <= 4000) {
+            syncLecteursBuffer.unshift(...lecteursToPush);
+          }
+        }
+      });
+      await flushPromise;
+    };
+
+    try {
+      if (isUrlInput) {
+        this.updateProgress(0, 1, 1, trimmed);
+        this.log('info', 'extractor', `Scan ciblé démarré sur : ${trimmed}`);
+
+        const seedPreview = await this.extractSingleUrlPreview(trimmed, { persist: false });
+        const finalSeedUrl = seedPreview.result.url_source || trimmed;
+        const seriesRootPath = extractSeriesRootPath(finalSeedUrl);
+
+        // Save direct players immediately if this URL itself is an episode/film
+        if (seedPreview.saved) {
+          insertSitemapEntriesBatch([{ url: finalSeedUrl, lastmod: null }]);
+          if (forceRescan || !isUrlAlreadyInFilmsWithLecteurs(finalSeedUrl)) {
+            const upserted = upsertFilmAndLecteurs({
+              ...seedPreview.result,
+              lastmod: new Date().toISOString(),
+            });
+            markSitemapEntryScanned(finalSeedUrl, 'extracted');
+            saved++;
+            syncFilmsBuffer.push(upserted.film);
+            syncLecteursBuffer.push(...upserted.lecteurs);
+          } else {
+            skippedExisting++;
+            markSitemapEntryScanned(finalSeedUrl, 'extracted');
+          }
+          processed++;
+          seenTargetKeys.add(finalSeedUrl.replace(/\/+$/, ''));
+        } else {
+          if (seedPreview.blockedReason && (seedPreview.httpStatus === 403 || seedPreview.httpStatus === 429 || seedPreview.httpStatus >= 500)) {
+            this.log('warn', 'extractor', `${finalSeedUrl} → ${seedPreview.blockedReason}`);
+          }
+          // Don't re-fetch the overview page as a target
+          seenTargetKeys.add(finalSeedUrl.replace(/\/+$/, ''));
+        }
+
+        const sameSeriesEps = filterSameSeriesUrls(finalSeedUrl, seedPreview.result.discoveredEpisodeUrls || []);
+        if (sameSeriesEps.length > 0) {
+          insertNewDiscoveredSitemapUrls(sameSeriesEps);
+          for (const epUrl of sameSeriesEps) {
+            if (enqueueTarget(epUrl)) discoveredEpisodes++;
+          }
+        }
+
+        // Also pull any matching episode URLs already known in local SQLite for the same series path
+        if (seriesRootPath) {
+          try {
+            const parsedSeed = new URL(finalSeedUrl);
+            const localPrefix = `${parsedSeed.origin}${seriesRootPath}`;
+            const localMatches = findAnimeUrlsInLocalDb(localPrefix, MAX_TARGETS);
+            const filteredLocal = filterSameSeriesUrls(finalSeedUrl, localMatches);
+            for (const u of filteredLocal) {
+              if (enqueueTarget(u)) discoveredEpisodes++;
+            }
+          } catch {
+            // Ignore URL parse error
+          }
+        }
+      } else {
+        this.log('info', 'extractor', `Recherche locale pour l’animé : "${trimmed}"…`);
+        const matchedUrls = findAnimeUrlsInLocalDb(trimmed, MAX_TARGETS);
+        if (matchedUrls.length === 0) {
+          throw new Error(
+            'Aucun animé trouvé dans le catalogue ou le sitemap pour ce nom. Collez directement l’URL de la page de l’animé.'
+          );
+        }
+        for (const u of matchedUrls) {
+          if (enqueueTarget(u)) discoveredEpisodes++;
+        }
+      }
+
+      if (targets.length === 0) {
+        await flushSupabaseBatch();
+        const msg =
+          saved > 0
+            ? `Scan ciblé terminé : ${saved} fiche(s) sauvegardée(s).`
+            : skippedExisting > 0
+              ? 'Cet animé/épisode a déjà des lecteurs en base. Cochez "Forcer le rescan" pour le ré-extraire.'
+              : 'Aucun épisode supplémentaire détecté sur cette URL.';
+        this.log(saved > 0 ? 'success' : 'info', 'extractor', msg);
+        return { processed, saved, discoveredEpisodes };
+      }
+
+      const initialSeedCount = processed;
+      const totalAtStart = initialSeedCount + targets.length;
+      this.updateProgress(processed, totalAtStart, 0, targets[0] ?? null);
+      this.log(
+        'info',
+        'extractor',
+        `Scan animé ciblé : ${targets.length} épisode(s)/page(s) à traiter · ${concurrency} robot(s) · délai ${delayMs}ms${forceRescan ? ' · forceRescan' : ''}.`
+      );
+
+      const worker = async () => {
+        while (true) {
+          if (await this.waitIfPaused()) break;
+          const myIdx = index++;
+          if (myIdx >= targets.length) break;
+          if (myIdx % 25 === 0 && this.checkMemoryPressure(profile.memoryGcThresholdMb, profile.memoryCircuitBreakerMb, 'extractor')) {
+            memoryAborted = true;
+            this.stopRequested = true;
+            break;
+          }
+
+          const targetUrl = targets[myIdx];
+          if (!forceRescan && isUrlAlreadyInFilmsWithLecteurs(targetUrl)) {
+            markSitemapEntryScanned(targetUrl, 'extracted');
+            skippedExisting++;
+            processed++;
+            this.updateProgress(processed, Math.max(this.progress.total, initialSeedCount + targets.length), activeWorkers, targetUrl);
+            continue;
+          }
+
+          activeWorkers++;
+          this.updateProgress(processed, Math.max(this.progress.total, initialSeedCount + targets.length), activeWorkers, targetUrl);
+
+          try {
+            const preview = await this.extractSingleUrlPreview(targetUrl, { persist: false });
+
+            // Support 1 extra hop (e.g. overview -> season page -> episodes) within the same series
+            const extraEps = filterSameSeriesUrls(
+              preview.result.url_source || targetUrl,
+              preview.result.discoveredEpisodeUrls || []
+            );
+            if (extraEps.length > 0) {
+              insertNewDiscoveredSitemapUrls(extraEps);
+              for (const epUrl of extraEps) {
+                if (enqueueTarget(epUrl)) discoveredEpisodes++;
+              }
+            }
+
+            if (preview.saved) {
+              insertSitemapEntriesBatch([{ url: targetUrl, lastmod: null }]);
+              const upserted = upsertFilmAndLecteurs({
+                ...preview.result,
+                lastmod: new Date().toISOString(),
+              });
+              markSitemapEntryScanned(targetUrl, 'extracted');
+              saved++;
+              syncFilmsBuffer.push(upserted.film);
+              syncLecteursBuffer.push(...upserted.lecteurs);
+              if (
+                syncFilmsBuffer.length >= batchSize ||
+                syncLecteursBuffer.length >= 100 ||
+                (syncFilmsBuffer.length > 0 && Date.now() - lastFlushAtMs >= 5000)
+              ) {
+                await flushSupabaseBatch();
+              }
+            } else {
+              const isBlocked = preview.httpStatus === 403 || preview.httpStatus === 429 || preview.httpStatus >= 500;
+              markSitemapEntryScanned(targetUrl, isBlocked ? 'error' : 'empty');
+            }
+          } catch (err) {
+            markSitemapEntryScanned(targetUrl, 'error');
+            this.log('error', 'extractor', `Erreur sur ${targetUrl} : ${err instanceof Error ? err.message : 'inconnue'}`);
+          } finally {
+            activeWorkers--;
+            processed++;
+            this.updateProgress(processed, Math.max(this.progress.total, initialSeedCount + targets.length), activeWorkers, targetUrl);
+            if (!this.stopRequested && delayMs > 0) {
+              await new Promise((r) => setTimeout(r, delayMs));
+            }
+          }
+        }
+      };
+
+      while (!this.stopRequested && !memoryAborted && index < targets.length) {
+        await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      }
+
+      await flushSupabaseBatch();
+      const skipMsg = skippedExisting > 0 ? `, ${skippedExisting} déjà extrait(s) ignoré(s)` : '';
+      this.log(
+        'success',
+        'extractor',
+        `Scan animé terminé : ${processed} page(s) analysée(s), ${saved} fiche(s) sauvegardée(s)${skipMsg}.`
+      );
+      return { processed, saved, discoveredEpisodes };
+    } finally {
+      this.endTask();
+    }
   }
 
   // --- Robot 3: Non-destructive Link Availability Check (keeps ALL links saved) ---

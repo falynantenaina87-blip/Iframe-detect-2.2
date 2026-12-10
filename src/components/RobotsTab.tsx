@@ -109,9 +109,10 @@ export function RobotsTab({
   const [importFeedback, setImportFeedback] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Unit test state
+  // Unit test & targeted single-anime scan state
   const [testUrl, setTestUrl] = useState(demoFixtures[0]?.url || 'demo://film-sample');
   const [testingUrl, setTestingUrl] = useState(false);
+  const [animeForceRescan, setAnimeForceRescan] = useState(false);
   const [testResult, setTestResult] = useState<UnitTestResponse | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
@@ -191,16 +192,34 @@ export function RobotsTab({
 
   const handleRunTestUrl = async (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmed = testUrl.trim();
+    if (!/^(https?:\/\/|demo:\/\/)/i.test(trimmed)) {
+      setTestError('Pour tester 1 URL, saisissez une URL complète (https://...). Pour un animé par nom, cliquez sur « Scanner tout l’animé ».');
+      return;
+    }
     setTestingUrl(true);
     setTestError(null);
     setTestResult(null);
     try {
-      const data = (await postAction('/api/robots/test-url', { url: testUrl })) as UnitTestResponse;
+      const data = (await postAction('/api/robots/test-url', { url: trimmed })) as UnitTestResponse;
       setTestResult(data);
     } catch (err) {
       setTestError(err instanceof Error ? err.message : 'Échec du test unitaire.');
     } finally {
       setTestingUrl(false);
+    }
+  };
+
+  const handleScanSingleAnime = async () => {
+    setTestError(null);
+    setTestResult(null);
+    try {
+      await postAction('/api/robots/extract-anime', {
+        query: testUrl.trim(),
+        forceRescan: animeForceRescan,
+      });
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : 'Échec du scan de l’animé.');
     }
   };
 
@@ -685,13 +704,13 @@ export function RobotsTab({
           )}
         </section>
 
-        {/* Unit Test on 1 URL */}
+        {/* Unit Test on 1 URL & Targeted Single-Anime Scan */}
         <section className="rounded-xl border border-slate-800 bg-[#111827] p-5 lg:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
             <div className="flex items-center gap-2">
               <FlaskConical className="h-4 w-4 text-blue-400" aria-hidden="true" />
               <h2 className="font-display text-base font-semibold text-slate-100">
-                Test unitaire d’extraction (1 URL)
+                Test unitaire &amp; Scan d’un animé précis
               </h2>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
@@ -712,27 +731,54 @@ export function RobotsTab({
             </div>
           </div>
 
-          <form onSubmit={handleRunTestUrl} className="mt-4 flex flex-col gap-3 sm:flex-row">
-            <div className="flex-1">
-              <label htmlFor="unit-test-url" className="sr-only">
-                URL à tester
-              </label>
-              <input
-                id="unit-test-url"
-                type="text"
-                value={testUrl}
-                onChange={(e) => setTestUrl(e.target.value)}
-                placeholder="https://... ou demo://film-sample"
-                className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
-              />
+          <p className="mt-3 text-xs text-slate-400">
+            Collez l’URL de la fiche d’un animé, l’URL d’un épisode ou son nom exact (déjà présent dans le sitemap) pour extraire tous ses épisodes et synchroniser vers Supabase.
+          </p>
+
+          <form onSubmit={handleRunTestUrl} className="mt-3 space-y-2.5">
+            <div className="flex flex-col gap-2.5 sm:flex-row">
+              <div className="flex-1">
+                <label htmlFor="unit-test-url" className="sr-only">
+                  URL ou nom de l’animé
+                </label>
+                <input
+                  id="unit-test-url"
+                  type="text"
+                  value={testUrl}
+                  onChange={(e) => setTestUrl(e.target.value)}
+                  placeholder="https://site.../anime/nom-anime/ ou nom (ex: Frieren)"
+                  className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={runtime.running || runtime.hydrating || !testUrl.trim()}
+                  onClick={() => void handleScanSingleAnime()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Scanner tout l’animé</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={testingUrl}
+                  className="rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {testingUrl ? 'Analyse…' : 'Tester 1 URL'}
+                </button>
+              </div>
             </div>
-            <button
-              type="submit"
-              disabled={testingUrl}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              {testingUrl ? 'Analyse…' : 'Tester l’URL'}
-            </button>
+
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={animeForceRescan}
+                onChange={(e) => setAnimeForceRescan(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-[#0B0F17] text-emerald-600"
+              />
+              <span>Forcer le rescan des épisodes déjà extraits</span>
+            </label>
           </form>
 
           {testError && (
