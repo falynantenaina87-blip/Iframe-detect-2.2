@@ -1,6 +1,7 @@
 import * as cheerio from 'cheerio';
 import type { ExtractedMediaResult, ExtractedPlayerCandidate, HostSelectOption, QualiteType } from './types.ts';
 import {
+  cleanSeoTitle,
   deduplicatePlayers,
   normalizeLanguage,
   normalizeMediaMetadata,
@@ -17,6 +18,9 @@ export interface ParsedSitemapResult {
 const IGNORED_IFRAME_HOST_FRAGMENTS = [
   'googletagmanager.com',
   'google-analytics.com',
+  'www.google.com',
+  'google.com/search',
+  'schema.org',
   'facebook.com/plugins',
   'disqus.com',
   'recaptcha',
@@ -607,20 +611,35 @@ function extractMadaraMangaId($: cheerio.CheerioAPI, html: string): string | nul
 export function extractPlayersFromHtml(html: string, pageUrl: string): ExtractedMediaResult {
   const $ = cheerio.load(html);
   const ogTitle = ($('meta[property="og:title"]').attr('content') || '').trim();
+  const chapterHeading = ($('#chapter-heading').first().text() || '').trim();
   const h1Title = (
-    $('#chapter-heading').first().text() ||
+    chapterHeading ||
     $('.post-title h1').first().text() ||
     $('h1').first().text() ||
     ''
   ).trim();
   const docTitle = ($('title').first().text() || '').trim();
   const h1IsUsable = Boolean(h1Title && !/^(?:voiranime|accueil|home)$/i.test(h1Title));
+  const cleanedOg = cleanSeoTitle(ogTitle);
+  const cleanedDoc = cleanSeoTitle(docTitle);
+  const hasEpisodeCue = (t: string) =>
+    /(?:episode|chapitre|ep)\s*\d+|\bs\d+\s*e\d+|[-–:]\s*\d{1,4}(?:\s*(?:vostfr|vf|vosta|multi|vo))?\s*$/i.test(t);
   const ogHasSeoPrefix = /^(?:regarder|voir|visionner|streaming|t[eé]l[eé]charger|watch)\b/i.test(ogTitle);
-  const rawTitle =
-    (h1IsUsable && (!ogTitle || ogHasSeoPrefix) ? h1Title : ogTitle) ||
-    (h1IsUsable ? h1Title : '') ||
-    docTitle ||
-    '';
+
+  let rawTitle = '';
+  if (h1IsUsable && hasEpisodeCue(h1Title)) {
+    rawTitle = h1Title;
+  } else if (cleanedOg && hasEpisodeCue(cleanedOg)) {
+    rawTitle = cleanedOg;
+  } else if (cleanedDoc && hasEpisodeCue(cleanedDoc)) {
+    rawTitle = cleanedDoc;
+  } else {
+    rawTitle =
+      (h1IsUsable && (!ogTitle || ogHasSeoPrefix) ? h1Title : ogTitle) ||
+      (h1IsUsable ? h1Title : '') ||
+      docTitle ||
+      '';
+  }
   const metaDesc =
     $('meta[name="description"]').attr('content') ||
     $('meta[property="og:description"]').attr('content') ||
@@ -982,13 +1001,44 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     if (!rawCode) return;
 
     const scriptType = ($(el).attr('type') || '').toLowerCase();
-    if (scriptType === 'application/json' || scriptType === 'application/ld+json') {
+    if (scriptType === 'application/ld+json') {
+      // Only extract VideoObject embedUrl/contentUrl from JSON-LD; never treat @context/WebPage/Organization as players
+      try {
+        const parsedLd = JSON.parse(rawCode);
+        const visitLd = (node: unknown) => {
+          if (!node) return;
+          if (Array.isArray(node)) {
+            node.forEach(visitLd);
+            return;
+          }
+          if (typeof node === 'object') {
+            const obj = node as Record<string, unknown>;
+            const t = String(obj['@type'] || '').toLowerCase();
+            if (t.includes('videoobject')) {
+              if (typeof obj.embedUrl === 'string') pushCandidate(obj.embedUrl);
+              if (typeof obj.contentUrl === 'string') pushCandidate(obj.contentUrl);
+            }
+            if (Array.isArray(obj['@graph'])) visitLd(obj['@graph']);
+          }
+        };
+        visitLd(parsedLd);
+      } catch {
+        // Ignore malformed JSON-LD
+      }
+      return;
+    }
+    if (scriptType === 'application/json') {
+      if (/"@context"\s*:/i.test(rawCode) && /schema\.org/i.test(rawCode)) {
+        return;
+      }
       for (const item of tryParseJsonArrayOrObject(rawCode)) {
         if (item && typeof item === 'object') {
           const obj = item as Record<string, unknown>;
+          const srv = (obj.server || obj.host || obj.name || obj.label) as string | undefined;
+          if (srv && srv.startsWith('@')) continue;
           pushCandidate(
             (obj.url || obj.src || obj.iframe || obj.embed || obj.link) as string | undefined,
-            (obj.server || obj.host || obj.name || obj.label) as string | undefined,
+            srv,
             (obj.lang || obj.language || obj.langue) as string | undefined,
             (obj.quality || obj.qualite) as string | undefined
           );

@@ -414,6 +414,74 @@ test('filterSitemapEntries preserves episodes whose slug starts with about/page/
   assert.equal(movieWithYear.media_type, 'film');
   assert.equal(movieWithYear.episode, 0);
   assert.equal(movieWithYear.annee, 2024);
+
+  // Sequel-numbered VF series (/anime/shingeki-no-kyojin-2-vf/...) must NOT confuse -2-vf or -3-vf in parent folder as episode number
+  const snk2Overview = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/',
+    'Shingeki no Kyojin 2 (VF)',
+    ''
+  );
+  assert.equal(snk2Overview.episode, 0);
+  assert.equal(snk2Overview.code_episode, '');
+
+  const snk2Ep5 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/shingeki-no-kyojin-2-05-vf/',
+    'Shingeki no Kyojin 2 (VF)',
+    ''
+  );
+  assert.equal(snk2Ep5.episode, 5);
+  assert.equal(snk2Ep5.code_episode, 'S01E05');
+
+  const snk2SaisonEp5 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/shingeki-no-kyojin-saison-2-05-vf/',
+    'Shingeki no Kyojin 2 (VF) - 05',
+    ''
+  );
+  assert.equal(snk2SaisonEp5.saison, 2);
+  assert.equal(snk2SaisonEp5.episode, 5);
+  assert.equal(snk2SaisonEp5.code_episode, 'S02E05');
+
+  const snk2VfAltSlug = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/shingeki-no-kyojin-2-vf-09/',
+    'Shingeki no Kyojin 2 VF - 09',
+    ''
+  );
+  assert.equal(snk2VfAltSlug.episode, 9);
+  assert.equal(snk2VfAltSlug.code_episode, 'S01E09');
+
+  const snk3Ep11 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/shingeki-no-kyojin-3-vf/shingeki-no-kyojin-3-11-vf/',
+    'Shingeki no Kyojin 3 (VF) - 11',
+    ''
+  );
+  assert.equal(snk3Ep11.episode, 11);
+  assert.equal(snk3Ep11.code_episode, 'S01E11');
+
+  // Yoast / Schema.org JSON-LD must NEVER be extracted as fake lecteurs
+  const overviewWithJsonLd = extractPlayersFromHtml(
+    `<!doctype html><html><head>
+      <meta property="og:title" content="Regarder gratuitement Shingeki no Kyojin 2 (VF) en HD - Voiranime" />
+      <script type="application/ld+json">{
+        "@context": "https://schema.org",
+        "@graph": [
+          { "@type": "WebSite", "url": "https://voiranime.cx/", "potentialAction": { "@type": "SearchAction", "target": "https://www.google.com/search?q=test" } }
+        ]
+      }</script>
+    </head><body><h1>Shingeki no Kyojin 2 (VF)</h1></body></html>`,
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/'
+  );
+  assert.equal(overviewWithJsonLd.lecteurs.length, 0);
+  assert.equal(overviewWithJsonLd.episode, 0);
+
+  // When h1 lacks episode number, og:title preserves episode number
+  const epWithGenericH1 = extractPlayersFromHtml(
+    `<!doctype html><html><head>
+      <meta property="og:title" content="Regarder gratuitement Shingeki no Kyojin 2 (VF) - 07 en Full HD sur Voiranime" />
+    </head><body><h1>Shingeki no Kyojin 2 (VF)</h1><iframe src="https://vidmoly.test/embed-ep07.html"></iframe></body></html>`,
+    'https://voiranime.cx/anime/shingeki-no-kyojin-2-vf/shingeki-no-kyojin-2-07-vf/'
+  );
+  assert.equal(epWithGenericH1.episode, 7);
+  assert.equal(epWithGenericH1.lecteurs.length, 1);
 });
 
 test('Madara episode & overview pages discover all episodes, all 7 hosts, and directory links', () => {

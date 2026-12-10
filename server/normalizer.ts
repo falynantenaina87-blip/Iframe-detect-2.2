@@ -216,6 +216,13 @@ export function normalizeMediaMetadata(
     urlPathname = urlSource;
   }
 
+  const pathSegments = urlPathname.split('/').filter(Boolean);
+  const lastPathSeg = pathSegments[pathSegments.length - 1] || '';
+  const parentPathSeg = pathSegments.length >= 2 ? pathSegments[pathSegments.length - 2] : '';
+  const isSeriesOverviewUrl =
+    pathSegments.length === 2 &&
+    /^(?:animes?|series?|mangas?|films?|drama|cartoons?)$/i.test(pathSegments[0]);
+
   const seoCleanedTitle = cleanSeoTitle(rawTitle);
   const workingTitle = seoCleanedTitle || rawTitle;
   const combined = `${urlPathname} ${rawTitle} ${contextText}`.toLowerCase();
@@ -224,26 +231,40 @@ export function normalizeMediaMetadata(
   let saison = 0;
   let episode = 0;
 
+  const titleAndSegForMatch = `${workingTitle} ${lastPathSeg}`;
   const sxeMatch =
-    `${workingTitle} ${urlPathname}`.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
-    `${workingTitle} ${urlPathname}`.match(/(\d{1,2})x(\d{1,4})/i);
+    titleAndSegForMatch.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
+    titleAndSegForMatch.match(/\b(\d{1,2})x(\d{1,4})\b/i);
 
   if (sxeMatch) {
     saison = parseInt(sxeMatch[1], 10);
     episode = parseInt(sxeMatch[2], 10);
   } else {
     const seasonOnly = `${workingTitle} ${urlPathname}`.match(/\b(?:s(?:aison|eason)[\s._/-]*(\d{1,2})|s(\d{1,2}))\b/i);
-    const epOnly = `${workingTitle} ${urlPathname}`.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
+    const epOnly = titleAndSegForMatch.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
     if (seasonOnly) saison = parseInt(seasonOnly[1] || seasonOnly[2], 10);
     if (epOnly) {
       episode = parseInt(epOnly[1], 10);
       if (saison === 0) saison = 1;
     } else {
-      // French streaming anime/episode convention: "... - 01 VOSTFR", "...-01-vostfr/", "...-125-vf"
+      // French streaming anime/episode convention:
+      // 1) Explicit separator in title anchored at end ("... - 01 VOSTFR", "... - 05", "... - 05 (VF)")
+      // 2) Only the final episode URL segment (never parent series slug like /anime/shingeki-no-kyojin-2-vf/)
+      const hasDistinctEpisodeSeg =
+        !isSeriesOverviewUrl &&
+        Boolean(lastPathSeg) &&
+        lastPathSeg.toLowerCase() !== parentPathSeg.toLowerCase();
+
       const trailingEp =
-        workingTitle.match(/[-–:\s]+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\b/i) ||
-        urlPathname.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:\/|$)/i) ||
-        workingTitle.match(/[-–:]\s*(\d{1,4})\s*$/);
+        workingTitle.match(/[-–:]\s*(\d{1,4})(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i) ||
+        (hasDistinctEpisodeSeg
+          ? lastPathSeg.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)$/i) ||
+            lastPathSeg.match(/[-_](\d{1,4})$/i)
+          : null) ||
+        (!isSeriesOverviewUrl && pathSegments.length >= 3
+          ? workingTitle.match(/\s+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\s*$/i)
+          : null);
+
       if (trailingEp) {
         const num = parseInt(trailingEp[1], 10);
         // Guard against treating a release year (1920..2035) as an episode number
