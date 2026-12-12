@@ -348,9 +348,10 @@ function tryParseJsonArrayOrObject(raw: string): unknown[] {
     if (parsed && typeof parsed === 'object') {
       const collected: unknown[] = [];
       for (const [key, val] of Object.entries(parsed as Record<string, unknown>)) {
+        if (key.startsWith('@') || /^(?:context|contexte|schema|type|id|graph)$/i.test(key)) continue;
         if (Array.isArray(val)) {
           for (const entry of val) {
-            if (typeof entry === 'string') {
+            if (typeof entry === 'string' && !/schema\.org|w3\.org/i.test(entry)) {
               collected.push({ server: key, url: entry });
             } else if (entry && typeof entry === 'object') {
               collected.push({ server: key, ...(entry as Record<string, unknown>) });
@@ -358,7 +359,7 @@ function tryParseJsonArrayOrObject(raw: string): unknown[] {
           }
         } else if (val && typeof val === 'object') {
           collected.push({ server: key, ...(val as Record<string, unknown>) });
-        } else if (typeof val === 'string') {
+        } else if (typeof val === 'string' && !/schema\.org|w3\.org/i.test(val)) {
           collected.push({ server: key, url: val });
         }
       }
@@ -717,6 +718,10 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
     const resolved = resolveSafeUrl(rawUrl, pageUrl);
     if (!resolved) return;
     if (NON_PLAYER_URL_RE.test(resolved)) return;
+    if (/schema\.org|w3\.org/i.test(resolved)) return;
+    if (serverHint && /^@/i.test(serverHint.trim())) {
+      serverHint = undefined;
+    }
 
     // Skip links pointing back to regular navigation or host-switcher pages on the same source host unless explicitly an embed/player route
     try {
