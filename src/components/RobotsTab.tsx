@@ -102,10 +102,14 @@ export function RobotsTab({
   const [apIntervalInput, setApIntervalInput] = useState(String(autopilot.interval_seconds));
   const [apConcurrency, setApConcurrency] = useState(autopilot.concurrency);
   const [apDelay, setApDelay] = useState(autopilot.delay_ms);
+  const [apSitemapRefresh, setApSitemapRefresh] = useState(autopilot.sitemap_refresh_enabled ?? true);
+  const [apSitemapUrls, setApSitemapUrls] = useState(autopilot.sitemap_urls || '');
   const [apSaving, setApSaving] = useState(false);
   const [apSavedMsg, setApSavedMsg] = useState(false);
 
   const parsedIntervalSec = Number(apIntervalInput.replace(',', '.'));
+  const isAutoUpdate4hActive =
+    autopilot.enabled && autopilot.interval_seconds === 14400 && autopilot.sitemap_refresh_enabled;
 
   // Sitemap state
   const [sitemapBaseUrl, setSitemapBaseUrl] = useState('');
@@ -126,7 +130,7 @@ export function RobotsTab({
   // Zero-lecteur detector & re-analyzer state
   const [zeroMediaType, setZeroMediaType] = useState<'anime' | 'all'>('anime');
   const [zeroIncludeSitemap, setZeroIncludeSitemap] = useState(true);
-  const [zeroCheckSupabase, setZeroCheckSupabase] = useState(true);
+  const [zeroCheckSupabase, setZeroCheckSupabase] = useState(false);
   const [zeroAutoContinue, setZeroAutoContinue] = useState(true);
   const [zeroDetecting, setZeroDetecting] = useState(false);
   const [zeroSummary, setZeroSummary] = useState<ZeroLecteursSummary | null>(null);
@@ -168,8 +172,15 @@ export function RobotsTab({
     setApDelay(preset.recommendedDelayMs);
   };
 
-  const handleSaveAutopilot = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveAutopilotPayload = async (payload: {
+    enabled: boolean;
+    power_plan: RenderPlanTier;
+    interval_seconds: number;
+    concurrency: number;
+    delay_ms: number;
+    sitemap_refresh_enabled: boolean;
+    sitemap_urls: string;
+  }) => {
     setApSaving(true);
     setApSavedMsg(false);
     setActionError(null);
@@ -177,21 +188,18 @@ export function RobotsTab({
       const res = await fetch('/api/autopilot/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          enabled: apEnabled,
-          power_plan: apPlan,
-          interval_seconds: parsedIntervalSec,
-          concurrency: apConcurrency,
-          delay_ms: apDelay,
-        }),
+        body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Sauvegarde impossible');
-      const updated = (await res.json()) as AutopilotConfig;
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || 'Sauvegarde impossible');
+      const updated = json as AutopilotConfig;
       setApEnabled(updated.enabled);
       setApPlan(updated.power_plan);
       setApIntervalInput(String(updated.interval_seconds));
       setApConcurrency(updated.concurrency);
       setApDelay(updated.delay_ms);
+      setApSitemapRefresh(updated.sitemap_refresh_enabled);
+      setApSitemapUrls(updated.sitemap_urls);
       setApSavedMsg(true);
       setTimeout(() => setApSavedMsg(false), 2500);
       onRefresh();
@@ -200,6 +208,31 @@ export function RobotsTab({
     } finally {
       setApSaving(false);
     }
+  };
+
+  const handleSaveAutopilot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveAutopilotPayload({
+      enabled: apEnabled,
+      power_plan: apPlan,
+      interval_seconds: parsedIntervalSec,
+      concurrency: apConcurrency,
+      delay_ms: apDelay,
+      sitemap_refresh_enabled: apSitemapRefresh,
+      sitemap_urls: apSitemapUrls,
+    });
+  };
+
+  const handleActivateAutoUpdate4h = async () => {
+    await saveAutopilotPayload({
+      enabled: true,
+      power_plan: apPlan,
+      interval_seconds: 14400,
+      concurrency: apConcurrency,
+      delay_ms: apDelay,
+      sitemap_refresh_enabled: true,
+      sitemap_urls: apSitemapUrls,
+    });
   };
 
   const handleRunTestUrl = async (e: React.FormEvent) => {
@@ -490,23 +523,41 @@ export function RobotsTab({
       {/* Row 1: Autopilot 24/7 + Notifications */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <section className="rounded-xl border border-slate-800 bg-[#111827] p-5 lg:col-span-7">
-          <div className="flex items-center justify-between gap-4 border-b border-slate-800 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-100">
                 Autopilote 24/7, Puissance & Ordonnancement
               </h2>
               <p className="mt-0.5 text-xs text-slate-400">
-                Enchaîne Sitemap → Pré-vol → Extracteur → Disponibilité → Qualité
+                Visite les sitemaps, détecte les nouveaux animés absents de la base et les enregistre
               </p>
             </div>
-            <button
-              type="button"
-              disabled={runtime.running || runtime.hydrating}
-              onClick={() => void postAction('/api/robots/autopilot/run')}
-              className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap shrink-0"
-            >
-              Lancer un cycle
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={apSaving}
+                onClick={() => void handleActivateAutoUpdate4h()}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  isAutoUpdate4hActive
+                    ? 'border border-emerald-700/70 bg-emerald-950/50 text-emerald-300 hover:bg-emerald-900/50'
+                    : 'border border-blue-700/70 bg-blue-950/50 text-blue-300 hover:bg-blue-900/50'
+                } disabled:opacity-50`}
+              >
+                {isAutoUpdate4hActive ? 'Auto-MÀJ 4h active' : 'Activer Auto-MÀJ 4h'}
+              </button>
+              <button
+                type="button"
+                disabled={runtime.running || runtime.hydrating}
+                onClick={() =>
+                  void postAction('/api/robots/autopilot/run', { forceSitemapRefresh: true }).catch((err) =>
+                    setActionError(err instanceof Error ? err.message : 'Erreur cycle Autopilote')
+                  )
+                }
+                className="rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-700 disabled:opacity-50 whitespace-nowrap"
+              >
+                Lancer un cycle
+              </button>
+            </div>
           </div>
 
           <form onSubmit={handleSaveAutopilot} className="mt-4 space-y-4">
@@ -577,25 +628,57 @@ export function RobotsTab({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
-              <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-200">
-                <input
-                  type="checkbox"
-                  checked={apEnabled}
-                  onChange={(e) => setApEnabled(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-600 bg-[#0B0F17] text-blue-600 focus:ring-blue-500"
-                />
-                <span>Activer l’autopilote planifié</span>
+            <div>
+              <label htmlFor="ap-sitemap-urls" className="block text-xs font-medium text-slate-300">
+                Sites / Sitemaps surveillés (1 URL par ligne · optionnel si SOURCE_BASE_URL défini)
               </label>
+              <textarea
+                id="ap-sitemap-urls"
+                rows={2}
+                value={apSitemapUrls}
+                onChange={(e) => setApSitemapUrls(e.target.value)}
+                placeholder={
+                  sitemapMeta.last_discovery_url ||
+                  'https://site-anime-1.org\nhttps://site-anime-2.org/sitemap_index.xml'
+                }
+                className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
 
-              <div className="flex items-center gap-4">
+            <div className="flex flex-col gap-2.5 pt-1">
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={apEnabled}
+                    onChange={(e) => setApEnabled(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-[#0B0F17] text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Activer l’autopilote planifié</span>
+                </label>
+
+                <label className="inline-flex cursor-pointer items-center gap-2.5 text-sm text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={apSitemapRefresh}
+                    onChange={(e) => setApSitemapRefresh(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-600 bg-[#0B0F17] text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>Visiter les sitemaps à chaque cycle (nouveaux animés)</span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
                 <span className="text-xs text-slate-400">
                   {apSavedMsg ? (
                     <span className="text-emerald-400">Paramètres enregistrés</span>
-                  ) : autopilot.last_status ? (
-                    `Dernier état : ${autopilot.last_status}`
                   ) : (
-                    'Aucun cycle exécuté'
+                    <>
+                      {autopilot.last_status ? `Dernier état : ${autopilot.last_status}` : 'Aucun cycle exécuté'}
+                      {autopilot.enabled && autopilot.next_run_at
+                        ? ` · Prochain : ${new Date(autopilot.next_run_at).toLocaleTimeString('fr-FR')}`
+                        : ''}
+                    </>
                   )}
                 </span>
                 <button
@@ -710,11 +793,11 @@ export function RobotsTab({
           >
             <div>
               <label htmlFor="sitemap-base-url" className="block text-xs font-medium text-slate-300">
-                URL racine du site (optionnel si SOURCE_BASE_URL défini)
+                URL(s) racine ou sitemap XML (optionnel si configuré ci-dessus)
               </label>
               <input
                 id="sitemap-base-url"
-                type="url"
+                type="text"
                 placeholder="https://exemple-catalogue.org"
                 value={sitemapBaseUrl}
                 onChange={(e) => setSitemapBaseUrl(e.target.value)}
@@ -1058,7 +1141,7 @@ export function RobotsTab({
                 onChange={(e) => setZeroCheckSupabase(e.target.checked)}
                 className="h-3.5 w-3.5 rounded border-slate-600 bg-[#0B0F17] text-amber-600"
               />
-              <span>Vérifier aussi Supabase (distant)</span>
+              <span>Vérifier aussi Supabase (distant · consomme du quota)</span>
             </label>
           )}
 

@@ -66,6 +66,8 @@ export interface AutopilotConfig {
   concurrency: number;
   delay_ms: number;
   power_plan: RenderPlanTier;
+  sitemap_refresh_enabled: boolean;
+  sitemap_urls: string;
   last_run_at: string | null;
   next_run_at: string | null;
   last_status: string | null;

@@ -110,6 +110,8 @@ export function initSchema(): void {
       concurrency INTEGER NOT NULL DEFAULT 3,
       delay_ms INTEGER NOT NULL DEFAULT 350,
       power_plan TEXT NOT NULL DEFAULT 'auto',
+      sitemap_refresh_enabled INTEGER NOT NULL DEFAULT 1,
+      sitemap_urls TEXT NOT NULL DEFAULT '',
       last_run_at TEXT,
       next_run_at TEXT,
       last_status TEXT
@@ -167,6 +169,12 @@ export function initSchema(): void {
   }
   if (!colNames.has('power_plan')) {
     db.exec(`ALTER TABLE autopilot_config ADD COLUMN power_plan TEXT NOT NULL DEFAULT 'auto';`);
+  }
+  if (!colNames.has('sitemap_refresh_enabled')) {
+    db.exec(`ALTER TABLE autopilot_config ADD COLUMN sitemap_refresh_enabled INTEGER NOT NULL DEFAULT 1;`);
+  }
+  if (!colNames.has('sitemap_urls')) {
+    db.exec(`ALTER TABLE autopilot_config ADD COLUMN sitemap_urls TEXT NOT NULL DEFAULT '';`);
   }
 
   const smCols = db.prepare(`PRAGMA table_info(sitemap_entries)`).all() as Array<{ name: string }>;
@@ -512,30 +520,48 @@ export function insertHydratedLecteursBatch(rows: LecteurRecord[]): void {
   }
 }
 
-export function insertSitemapEntriesBatch(
+export function insertSitemapEntriesBatchDetailed(
   entries: Array<{ url: string; lastmod: string | null }>,
   opts: { deferPendingCountInvalidation?: boolean } = {}
-): number {
-  if (entries.length === 0) return 0;
+): { processed: number; newlyInserted: number; newEntries: Array<{ url: string; lastmod: string | null }> } {
+  if (entries.length === 0) return { processed: 0, newlyInserted: 0, newEntries: [] };
   const now = new Date().toISOString();
+  let newlyInserted = 0;
+  const newEntries: Array<{ url: string; lastmod: string | null }> = [];
   db.exec('BEGIN IMMEDIATE');
   try {
-    const stmt = db.prepare(`
-      INSERT INTO sitemap_entries (url, lastmod, discovered_at)
+    const insertIgnoreStmt = db.prepare(`
+      INSERT OR IGNORE INTO sitemap_entries (url, lastmod, discovered_at)
       VALUES (?, ?, ?)
-      ON CONFLICT(url) DO UPDATE SET
-        lastmod = COALESCE(excluded.lastmod, sitemap_entries.lastmod)
+    `);
+    const updateLastmodStmt = db.prepare(`
+      UPDATE sitemap_entries
+      SET lastmod = COALESCE(?, lastmod)
+      WHERE url = ?
     `);
     for (const e of entries) {
-      stmt.run(e.url, e.lastmod ?? null, now);
+      const info = insertIgnoreStmt.run(e.url, e.lastmod ?? null, now);
+      if (Number(info.changes) > 0) {
+        newlyInserted++;
+        newEntries.push({ url: e.url, lastmod: e.lastmod ?? null });
+      } else if (e.lastmod) {
+        updateLastmodStmt.run(e.lastmod, e.url);
+      }
     }
     db.exec('COMMIT');
     invalidateStatsCache(!opts.deferPendingCountInvalidation);
-    return entries.length;
+    return { processed: entries.length, newlyInserted, newEntries };
   } catch (err) {
     db.exec('ROLLBACK');
     throw err;
   }
+}
+
+export function insertSitemapEntriesBatch(
+  entries: Array<{ url: string; lastmod: string | null }>,
+  opts: { deferPendingCountInvalidation?: boolean } = {}
+): number {
+  return insertSitemapEntriesBatchDetailed(entries, opts).processed;
 }
 
 export function setSitemapMeta(key: string, value: string): void {
@@ -1336,6 +1362,8 @@ export function getAutopilotConfig(): AutopilotConfig {
     concurrency: clamped.concurrency,
     delay_ms: clamped.delay_ms,
     power_plan: clamped.power_plan,
+    sitemap_refresh_enabled: row?.sitemap_refresh_enabled === undefined ? true : Boolean(row.sitemap_refresh_enabled),
+    sitemap_urls: typeof row?.sitemap_urls === 'string' ? row.sitemap_urls : '',
     last_run_at: (row?.last_run_at as string) || null,
     next_run_at: (row?.next_run_at as string) || null,
     last_status: (row?.last_status as string) || null,
@@ -1346,6 +1374,16 @@ export function getAutopilotConfig(): AutopilotConfig {
 export function saveAutopilotConfig(patch: Partial<AutopilotConfig>): AutopilotConfig {
   const current = getAutopilotConfig();
   const nextEnabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : current.enabled ? 1 : 0;
+  const nextSitemapRefresh =
+    patch.sitemap_refresh_enabled !== undefined
+      ? patch.sitemap_refresh_enabled
+        ? 1
+        : 0
+      : current.sitemap_refresh_enabled
+        ? 1
+        : 0;
+  const nextSitemapUrls =
+    patch.sitemap_urls !== undefined ? String(patch.sitemap_urls).trim() : current.sitemap_urls;
   const clamped = clampAutopilotSettings({
     power_plan: patch.power_plan ?? current.power_plan,
     interval_seconds: patch.interval_seconds ?? current.interval_seconds,
@@ -1356,6 +1394,7 @@ export function saveAutopilotConfig(patch: Partial<AutopilotConfig>): AutopilotC
   db.prepare(
     `UPDATE autopilot_config
      SET enabled = ?, interval_minutes = ?, interval_seconds = ?, concurrency = ?, delay_ms = ?, power_plan = ?,
+         sitemap_refresh_enabled = ?, sitemap_urls = ?,
          last_run_at = COALESCE(?, last_run_at),
          next_run_at = COALESCE(?, next_run_at),
          last_status = COALESCE(?, last_status)
@@ -1367,6 +1406,8 @@ export function saveAutopilotConfig(patch: Partial<AutopilotConfig>): AutopilotC
     clamped.concurrency,
     clamped.delay_ms,
     clamped.power_plan,
+    nextSitemapRefresh,
+    nextSitemapUrls,
     patch.last_run_at ?? null,
     patch.next_run_at ?? null,
     patch.last_status ?? null

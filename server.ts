@@ -30,6 +30,7 @@ import {
 import { isDemoUrl, validateExternalUrl } from './server/normalizer.ts';
 import { DEMO_FIXTURES } from './server/demoFixtures.ts';
 import { normalizePlanTier, resolvePowerProfile } from './server/power.ts';
+import { parseSitemapSourceList } from './server/autopilotLogic.ts';
 
 // Initialize SQLite schema and pragmas immediately
 initSchema();
@@ -117,14 +118,22 @@ app.post('/api/robots/sitemap/discover', (req, res) => {
     return;
   }
   const baseUrl = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : undefined;
+  const apCfg = getAutopilotConfig();
+  const meta = getSitemapMetaAll();
   if (baseUrl) {
     try {
-      validateExternalUrl(baseUrl);
+      const parsed = parseSitemapSourceList([baseUrl], { strict: true });
+      if (parsed.length === 0) {
+        res.status(400).json({ error: 'Renseignez au moins une URL valide (ex: https://exemple.com).' });
+        return;
+      }
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'URL invalide.' });
       return;
     }
-  } else if (!(process.env.SOURCE_BASE_URL || '').trim()) {
+  } else if (
+    parseSitemapSourceList([apCfg.sitemap_urls, process.env.SOURCE_BASE_URL, meta.last_discovery_url]).length === 0
+  ) {
     res.status(400).json({ error: 'Renseignez une URL source (ex: https://exemple.com).' });
     return;
   }
@@ -338,7 +347,7 @@ app.post('/api/robots/quality/start', (req, res) => {
 });
 
 // Autopilot & Lifecycle Controls
-app.post('/api/robots/autopilot/run', (_req, res) => {
+app.post('/api/robots/autopilot/run', (req, res) => {
   if (robotManager.isHydrating()) {
     res.status(409).json({ error: 'Restauration initiale Supabase en cours, veuillez patienter.' });
     return;
@@ -347,7 +356,8 @@ app.post('/api/robots/autopilot/run', (_req, res) => {
     res.status(409).json({ error: 'Un robot est déjà actif.' });
     return;
   }
-  void robotManager.runAutopilotCycle({ manual: true });
+  const forceSitemapRefresh = Boolean(req.body?.forceSitemapRefresh);
+  void robotManager.runAutopilotCycle({ manual: true, forceSitemapRefresh });
   res.json({ started: true });
 });
 
@@ -383,6 +393,24 @@ app.put('/api/autopilot/config', (req, res) => {
   const concurrency = body.concurrency !== undefined ? Number(body.concurrency) : undefined;
   const delay_ms = body.delay_ms !== undefined ? Number(body.delay_ms) : undefined;
   const power_plan = body.power_plan !== undefined ? normalizePlanTier(body.power_plan) : undefined;
+  const sitemap_refresh_enabled =
+    body.sitemap_refresh_enabled !== undefined ? Boolean(body.sitemap_refresh_enabled) : undefined;
+
+  let sitemap_urls: string | undefined;
+  if (body.sitemap_urls !== undefined) {
+    const rawList = String(body.sitemap_urls || '').trim();
+    if (!rawList) {
+      sitemap_urls = '';
+    } else {
+      try {
+        const parsedUrls = parseSitemapSourceList([rawList], { strict: true });
+        sitemap_urls = parsedUrls.join('\n');
+      } catch (err) {
+        res.status(400).json({ error: err instanceof Error ? err.message : 'URL sitemap invalide.' });
+        return;
+      }
+    }
+  }
 
   const saved = saveAutopilotConfig({
     enabled,
@@ -390,6 +418,8 @@ app.put('/api/autopilot/config', (req, res) => {
     concurrency,
     delay_ms,
     power_plan,
+    sitemap_refresh_enabled,
+    sitemap_urls,
   });
 
   if (enabled) {
@@ -507,7 +537,7 @@ app.get('/api/deploy/info', (_req, res) => {
       key: 'SOURCE_BASE_URL',
       configured: Boolean((process.env.SOURCE_BASE_URL || '').trim()),
       required: false,
-      description: 'URL racine du site catalogue cible pour la découverte Sitemap.',
+      description: 'URL(s) racine ou sitemap(s) XML cibles (séparées par virgules ou retours à la ligne).',
     },
     {
       key: 'SOURCE_COOKIE',
@@ -558,6 +588,12 @@ app.get('/api/deploy/info', (_req, res) => {
       configured: Boolean((process.env.RENDER_MAX_CONCURRENCY || '').trim()),
       required: false,
       description: 'Plafond optionnel du nombre de robots parallèles en mode auto.',
+    },
+    {
+      key: 'SKIP_INITIAL_HYDRATION',
+      configured: process.env.SKIP_INITIAL_HYDRATION === 'true',
+      required: false,
+      description: 'Mettre à true sur Supabase Gratuit (5 Go) pour éviter de re-télécharger toute la base à chaque redémarrage.',
     },
   ];
 

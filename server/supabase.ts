@@ -9,6 +9,7 @@ import {
   markExistingFilmsAsScanned,
   walCheckpointTruncate,
 } from './db.ts';
+import { shouldSkipHydrationByCounts } from './autopilotLogic.ts';
 
 const PAGE_SIZE = 500;
 const MEMORY_GC_THRESHOLD_MB = 200;
@@ -204,6 +205,52 @@ export async function hydrateFromSupabase(callbacks: {
   let lecteursLoaded = 0;
   let sitemapLoaded = 0;
   let aborted = false;
+
+  // Lightweight HEAD count pre-check (< 1 KB): skip downloading 100+ MB if local SQLite is already up to date
+  try {
+    const localCounts = getLocalCounts();
+    if (localCounts.films > 0 || localCounts.lecteurs > 0 || localCounts.sitemap_entries > 0) {
+      const [rFilms, rLecteurs, rSitemap] = await Promise.all([
+        fetchRemoteCount(cfg.url, cfg.key, 'films'),
+        fetchRemoteCount(cfg.url, cfg.key, 'lecteurs'),
+        (async () => {
+          try {
+            const r = await fetch(`${cfg.url}/rest/v1/sitemap_entries?select=url&limit=1`, {
+              method: 'HEAD',
+              headers: getHeaders(cfg.key, { Prefer: 'count=exact' }),
+              signal: AbortSignal.timeout(8000),
+            });
+            const range = r.headers.get('content-range');
+            const n = parseInt(range?.split('/')[1] || '', 10);
+            return Number.isFinite(n) ? n : null;
+          } catch {
+            return null;
+          }
+        })(),
+      ]);
+      if (
+        shouldSkipHydrationByCounts(localCounts, {
+          films: rFilms,
+          lecteurs: rLecteurs,
+          sitemap_entries: rSitemap,
+        })
+      ) {
+        callbacks.onLog(
+          'success',
+          `Base locale déjà à jour (${localCounts.films} fiches, ${localCounts.lecteurs} lecteurs) — restauration réseau ignorée pour économiser la bande passante.`
+        );
+        markExistingFilmsAsScanned();
+        return {
+          abortedByMemoryLimit: false,
+          films: localCounts.films,
+          lecteurs: localCounts.lecteurs,
+          sitemap: localCounts.sitemap_entries,
+        };
+      }
+    }
+  } catch {
+    // Proceed with normal hydration if pre-check fails
+  }
 
   // 1. Hydrate films via keyset cursor id=gt.X
   let lastFilmId = 0;
@@ -459,9 +506,8 @@ export async function fetchExistingFilmUrlsWithLecteursInSupabase(urls: string[]
               }
               if (rowsNeedingFallback.length > 0) {
                 const filmIdToUrl = new Map(rowsNeedingFallback.map((x) => [x.id, x.url_source]));
-                const lMap = await fetchRemoteLecteursByFilmIds(cfg, Array.from(filmIdToUrl.keys()));
-                for (const key of lMap.keys()) {
-                  const fId = Number(key.split('::')[0]);
+                const existingFilmIds = await fetchRemoteFilmIdsHavingLecteurs(cfg, Array.from(filmIdToUrl.keys()));
+                for (const fId of existingFilmIds) {
                   const urlSrc = filmIdToUrl.get(fId);
                   if (!urlSrc) continue;
                   for (const inp of variantToInputs.get(urlSrc) || []) {
@@ -474,7 +520,7 @@ export async function fetchExistingFilmUrlsWithLecteursInSupabase(urls: string[]
           }
         }
 
-        // Fallback two-step lookup: films -> lecteurs
+        // Fallback two-step lookup: films -> lecteurs (select=film_id only to minimize egress)
         const fRes = await fetch(
           `${cfg.url}/rest/v1/films?select=id,url_source&url_source=in.(${encodeURIComponent(inList)})`,
           { headers: getHeaders(cfg.key), signal: AbortSignal.timeout(10000) }
@@ -489,9 +535,8 @@ export async function fetchExistingFilmUrlsWithLecteursInSupabase(urls: string[]
           }
         }
         if (filmIdToUrl.size === 0) continue;
-        const lMap = await fetchRemoteLecteursByFilmIds(cfg, Array.from(filmIdToUrl.keys()));
-        for (const key of lMap.keys()) {
-          const fId = Number(key.split('::')[0]);
+        const existingFilmIds = await fetchRemoteFilmIdsHavingLecteurs(cfg, Array.from(filmIdToUrl.keys()));
+        for (const fId of existingFilmIds) {
           const urlSrc = filmIdToUrl.get(fId);
           if (!urlSrc) continue;
           for (const inp of variantToInputs.get(urlSrc) || []) {
@@ -788,6 +833,32 @@ async function fetchRemoteFilmsByUrls(
     }
   }
   return result;
+}
+
+async function fetchRemoteFilmIdsHavingLecteurs(
+  cfg: { url: string; key: string },
+  filmIds: number[]
+): Promise<Set<number>> {
+  const found = new Set<number>();
+  const uniqueIds = Array.from(new Set(filmIds.filter((id) => Number.isFinite(id) && id > 0)));
+  for (let i = 0; i < uniqueIds.length; i += 25) {
+    const slice = uniqueIds.slice(i, i + 25);
+    const endpoint = `${cfg.url}/rest/v1/lecteurs?select=film_id&film_id=in.(${slice.join(',')})&limit=1000`;
+    const res = await fetchSupabaseWithRetry(endpoint, {
+      method: 'GET',
+      headers: getHeaders(cfg.key),
+    });
+    if (!res.ok) continue;
+    const rows = (await res.json()) as Array<{ film_id?: number }>;
+    if (Array.isArray(rows)) {
+      for (const r of rows) {
+        if (Number.isFinite(Number(r?.film_id))) {
+          found.add(Number(r.film_id));
+        }
+      }
+    }
+  }
+  return found;
 }
 
 async function fetchRemoteLecteursByFilmIds(
