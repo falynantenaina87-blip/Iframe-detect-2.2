@@ -148,6 +148,61 @@ export function normalizeServerName(
   return `Lecteur ${index + 1} · ${provider}`;
 }
 
+export function deduplicateRepeatedTitleSegments(raw: string): string {
+  const s = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+
+  const parts = s
+    .split(/\s+[-–—|]\s+|\s+:\s+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length <= 1) return s;
+
+  const normalizeKey = (t: string) =>
+    t
+      .toLowerCase()
+      .replace(/[’`]/g, "'")
+      .replace(/\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?\s*$/i, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const collapsed: string[] = [];
+  for (const part of parts) {
+    const prev = collapsed[collapsed.length - 1];
+    if (!prev) {
+      collapsed.push(part);
+      continue;
+    }
+
+    const prevKey = normalizeKey(prev);
+    const curKey = normalizeKey(part);
+    if (prevKey && prevKey === curKey) {
+      // Keep the richer form if one includes a language tag like (VF) / VOSTFR
+      if (part.length > prev.length) {
+        collapsed[collapsed.length - 1] = part;
+      }
+      continue;
+    }
+
+    // Handle "Series Name - Series Name 11 VOSTFR" / "Series Name - Series Name Episode 11"
+    if (prevKey.length >= 3 && part.toLowerCase().startsWith(prev.toLowerCase())) {
+      const tail = part.slice(prev.length).trim();
+      if (/^(?:s(?:aison|eason)?\s*\d|e(?:p(?:isode)?)?\s*\d|chapitre\s*\d|\d{1,4}\b|\(?(?:vostfr|vf|vosta|multi|vo)\)?\b)/i.test(tail)) {
+        if (/^\(?(?:vostfr|vf|vosta|multi|vo)\)?$/i.test(tail)) {
+          collapsed[collapsed.length - 1] = `${prev} ${tail}`.trim();
+        } else {
+          collapsed.push(tail);
+        }
+        continue;
+      }
+    }
+
+    collapsed.push(part);
+  }
+
+  return collapsed.join(' - ').trim();
+}
+
 export function cleanSeoTitle(raw: string): string {
   let s = (raw || '').replace(/\s+/g, ' ').trim();
   if (!s) return '';
@@ -190,7 +245,7 @@ export function cleanSeoTitle(raw: string): string {
     if (s === before) break;
   }
 
-  return s.replace(/\s+/g, ' ').trim();
+  return deduplicateRepeatedTitleSegments(s.replace(/\s+/g, ' ').trim());
 }
 
 export function normalizeMediaMetadata(

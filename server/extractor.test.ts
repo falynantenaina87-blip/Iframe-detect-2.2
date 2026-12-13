@@ -948,3 +948,54 @@ test('post-deployment hydration skips already-indexed animes and trailing-slash 
   }
 });
 
+test('deduplicates repeated Madara title segments without corrupting real titles', () => {
+  const tr = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/tokyo-revengers-4/tokyo-revengers-4-11-vostfr/',
+    'Tokyo Revengers 4 - Tokyo Revengers 4 - 11 VOSTFR',
+    ''
+  );
+  assert.equal(tr.titre_serie, 'Tokyo Revengers 4');
+  assert.equal(tr.titre, 'Tokyo Revengers 4 - 11 VOSTFR');
+  assert.equal(tr.episode, 11);
+  assert.equal(tr.code_episode, 'S01E11');
+
+  const apoth = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/the-apothecary-diaries-3/the-apothecary-diaries-3-11-vostfr/',
+    'Regarder gratuitement The Apothecary Diaries 3 - The Apothecary Diaries 3 11 VOSTFR en HD sur Voiranime',
+    ''
+  );
+  assert.equal(apoth.titre_serie, 'The Apothecary Diaries 3');
+  assert.equal(apoth.titre, 'The Apothecary Diaries 3 - 11 VOSTFR');
+  assert.equal(apoth.episode, 11);
+
+  const apostrophe = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/lattaque/lattaque-05-vf/',
+    "L'Attaque - L’Attaque - 05 VF",
+    ''
+  );
+  assert.equal(apostrophe.titre_serie, "L'Attaque");
+  assert.equal(apostrophe.episode, 5);
+
+  const mob = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/mob-psycho-100/mob-psycho-100-12-vostfr/',
+    'Mob Psycho 100 - 12 VOSTFR',
+    ''
+  );
+  assert.equal(mob.titre_serie, 'Mob Psycho 100');
+  assert.equal(mob.episode, 12);
+
+  const html = `<!doctype html><html><head>
+    <title>Tokyo Revengers 4 - Tokyo Revengers 4 - 11 VOSTFR</title>
+  </head><body>
+    <h1 id="chapter-heading">Tokyo Revengers 4 - Tokyo Revengers 4 - 11</h1>
+    <iframe src="https://vidmoly.test/embed-tr11.html"></iframe>
+  </body></html>`;
+  const extracted = extractPlayersFromHtml(
+    html,
+    'https://voiranime.cx/anime/tokyo-revengers-4/tokyo-revengers-4-11-vostfr/'
+  );
+  assert.equal(extracted.titre_serie, 'Tokyo Revengers 4');
+  assert.equal(extracted.episode, 11);
+});
+
+
