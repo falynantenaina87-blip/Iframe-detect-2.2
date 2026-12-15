@@ -536,7 +536,17 @@ export function insertSitemapEntriesBatchDetailed(
     `);
     const updateLastmodStmt = db.prepare(`
       UPDATE sitemap_entries
-      SET lastmod = COALESCE(?, lastmod)
+      SET lastmod = COALESCE(?, lastmod),
+          last_scanned_at = CASE
+            WHEN ? IS NOT NULL AND (lastmod IS NULL OR ? > lastmod) AND scan_status IN ('empty', 'error')
+            THEN NULL
+            ELSE last_scanned_at
+          END,
+          scan_status = CASE
+            WHEN ? IS NOT NULL AND (lastmod IS NULL OR ? > lastmod) AND scan_status IN ('empty', 'error')
+            THEN 'pending'
+            ELSE scan_status
+          END
       WHERE url = ?
     `);
     for (const e of entries) {
@@ -545,7 +555,7 @@ export function insertSitemapEntriesBatchDetailed(
         newlyInserted++;
         newEntries.push({ url: e.url, lastmod: e.lastmod ?? null });
       } else if (e.lastmod) {
-        updateLastmodStmt.run(e.lastmod, e.url);
+        updateLastmodStmt.run(e.lastmod, e.lastmod, e.lastmod, e.lastmod, e.lastmod, e.url);
       }
     }
     db.exec('COMMIT');
@@ -844,7 +854,8 @@ export function getUrlsForExtraction(
         ELSE 2
       END ASC,
       ${priorityExpr},
-      s.discovered_at ASC
+      COALESCE(s.lastmod, s.discovered_at) DESC,
+      s.discovered_at DESC
     LIMIT ?
   `
   );

@@ -829,6 +829,27 @@ class RobotManager {
     let stoppedByMemory = false;
 
     try {
+      const prependDirectRootSitemap = async (rootSitemapUrl: string): Promise<boolean> => {
+        if (queuedSitemaps.has(rootSitemapUrl)) return false;
+        try {
+          validateExternalUrl(rootSitemapUrl);
+          const { status, buffer } = await this.fetchBufferWithTimeout(rootSitemapUrl, 15000, 1);
+          const isGz = rootSitemapUrl.endsWith('.gz') || (buffer[0] === 0x1f && buffer[1] === 0x8b);
+          const headText = isGz ? '' : buffer.toString('utf8', 0, Math.min(buffer.length, 1024));
+          const looksXml = isGz || /<(?:urlset|sitemapindex|\?xml)\b/i.test(headText);
+          if (status === 200 && buffer.length > 30 && looksXml) {
+            visitedSitemaps.delete(rootSitemapUrl);
+            queue.unshift(rootSitemapUrl);
+            queuedSitemaps.add(rootSitemapUrl);
+            this.log('success', 'sitemap', `Flux nouveautés prioritaire détecté : ${rootSitemapUrl}`);
+            return true;
+          }
+        } catch {
+          // Optional direct /sitemap.xml fallback not available
+        }
+        return false;
+      };
+
       if (queue.length === 0) {
         for (const srcUrl of sources) {
           if (await this.waitIfPaused()) break;
@@ -839,20 +860,34 @@ class RobotManager {
               queuedSitemaps.add(srcUrl);
               this.log('success', 'sitemap', `Sitemap XML ciblé : ${srcUrl}`);
             }
+            try {
+              const originRootSitemap = `${new URL(srcUrl).origin}/sitemap.xml`;
+              if (originRootSitemap.toLowerCase() !== srcUrl.toLowerCase()) {
+                await prependDirectRootSitemap(originRootSitemap);
+              }
+            } catch {
+              // Ignore malformed URL
+            }
             continue;
           }
 
           const srcNoSlash = srcUrl.replace(/\/+$/, '');
+          const directRootSitemap = `${srcNoSlash}/sitemap.xml`;
           const candidates = [
+            directRootSitemap,
             `${srcNoSlash}/sitemap_index.xml`,
-            `${srcNoSlash}/sitemap.xml`,
             `${srcNoSlash}/wp-sitemap.xml`,
             `${srcNoSlash}/sitemap_index.xml.gz`,
             `${srcNoSlash}/sitemap.xml.gz`,
           ];
 
-          // 1. Check robots.txt for explicit Sitemap: directives
+          // 1. Check /sitemap.xml first for sites publishing latest episodes directly in root feed
           let foundForSource = 0;
+          if (await prependDirectRootSitemap(directRootSitemap)) {
+            foundForSource++;
+          }
+
+          // 2. Check robots.txt for explicit Sitemap: directives
           try {
             const origin = new URL(srcNoSlash).origin;
             const robotsTxt = await this.fetchTextWithTimeout(`${origin}/robots.txt`, 12000, 1);
@@ -873,7 +908,7 @@ class RobotManager {
             // Ignore robots.txt failure
           }
 
-          // 2. Check standard root sitemap URLs
+          // 3. Check remaining standard root sitemap URLs
           for (const c of candidates) {
             if (await this.waitIfPaused()) break;
             if (queuedSitemaps.has(c)) continue;
@@ -884,11 +919,25 @@ class RobotManager {
                 queuedSitemaps.add(c);
                 foundForSource++;
                 this.log('success', 'sitemap', `Sitemap racine trouvé : ${c}`);
-                if (foundForSource >= 2) break;
+                if (foundForSource >= 3) break;
               }
             } catch {
               // Try next candidate
             }
+          }
+        }
+      } else {
+        // When resuming an incomplete historical crawl, still prepend each source's /sitemap.xml
+        // so today's newly published episodes are never blocked behind old sub-sitemaps.
+        for (const srcUrl of sources) {
+          if (await this.waitIfPaused()) break;
+          try {
+            const originRootSitemap = isDirectSitemapXmlUrl(srcUrl)
+              ? `${new URL(srcUrl).origin}/sitemap.xml`
+              : `${srcUrl.replace(/\/+$/, '')}/sitemap.xml`;
+            await prependDirectRootSitemap(originRootSitemap);
+          } catch {
+            // Ignore invalid source URL
           }
         }
       }
@@ -2346,7 +2395,7 @@ class RobotManager {
           lastDiscoveryAtIso: meta.last_discovery_at || null,
           intervalSeconds: cfgStart.interval_seconds,
           sitemapRefreshEnabled: cfgStart.sitemap_refresh_enabled,
-          forceSitemapRefresh: Boolean(options.forceSitemapRefresh || (options.manual && cfgStart.sitemap_refresh_enabled)),
+          forceSitemapRefresh: Boolean(options.forceSitemapRefresh || options.manual),
         });
 
         if (shouldRefresh) {

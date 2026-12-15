@@ -8,7 +8,7 @@ import {
   shouldRefreshSitemapsOnCycle,
   shouldSkipHydrationByCounts,
 } from './autopilotLogic.ts';
-import { db, initSchema, insertSitemapEntriesBatchDetailed } from './db.ts';
+import { db, getUrlsForExtraction, initSchema, insertSitemapEntriesBatchDetailed } from './db.ts';
 
 test('parseSitemapSourceList parses multiple sites and direct XML sitemaps and deduplicates', () => {
   const parsed = parseSitemapSourceList([
@@ -187,4 +187,71 @@ test('insertSitemapEntriesBatchDetailed returns only brand-new URLs in newEntrie
     db.prepare('DELETE FROM sitemap_entries WHERE url IN (?, ?, ?)').run(uniqueA, uniqueB, uniqueC);
   }
 });
+
+test('getUrlsForExtraction prioritizes newest lastmod episodes ahead of older pending and error URLs', () => {
+  initSchema();
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const oldPending = `https://prio-${stamp}.example/anime/old-show/episode-01/`;
+  const oldError = `https://prio-${stamp}.example/anime/err-show/episode-02/`;
+  const brandNewEp = `https://prio-${stamp}.example/anime/chitose-is-in-the-ramune-bottle/chitose-is-in-the-ramune-bottle-23-vostfr/`;
+
+  try {
+    db.prepare(
+      `INSERT INTO sitemap_entries (url, lastmod, discovered_at, last_scanned_at, scan_status)
+       VALUES (?, ?, ?, NULL, 'pending')`
+    ).run(oldPending, '2026-11-01T10:00:00Z', '2026-11-01T10:00:00Z');
+
+    db.prepare(
+      `INSERT INTO sitemap_entries (url, lastmod, discovered_at, last_scanned_at, scan_status)
+       VALUES (?, ?, ?, ?, 'error')`
+    ).run(oldError, '2026-12-10T10:00:00Z', '2026-12-10T10:00:00Z', '2026-12-11T10:00:00Z');
+
+    db.prepare(
+      `INSERT INTO sitemap_entries (url, lastmod, discovered_at, last_scanned_at, scan_status)
+       VALUES (?, ?, ?, NULL, 'pending')`
+    ).run(brandNewEp, '2026-12-15T17:05:13+00:00', '2026-12-15T17:10:00Z');
+
+    const queue = getUrlsForExtraction(false, 50, {
+      retryErrorsBeforeIso: '2026-12-15T18:00:00Z',
+    }).map((r) => r.url);
+
+    const idxNew = queue.indexOf(brandNewEp);
+    const idxOldPending = queue.indexOf(oldPending);
+    const idxOldError = queue.indexOf(oldError);
+
+    assert.notEqual(idxNew, -1);
+    assert.notEqual(idxOldPending, -1);
+    assert.notEqual(idxOldError, -1);
+    assert.ok(idxNew < idxOldPending, 'Brand-new episode must come before older pending URLs');
+    assert.ok(idxOldPending < idxOldError, 'Unscanned URLs must come before old errors');
+  } finally {
+    db.prepare('DELETE FROM sitemap_entries WHERE url IN (?, ?, ?)').run(oldPending, oldError, brandNewEp);
+  }
+});
+
+test('insertSitemapEntriesBatchDetailed requeues empty/error entry when sitemap lastmod increases', () => {
+  initSchema();
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const epUrl = `https://lastmod-${stamp}.example/anime/chitose/chitose-23-vostfr/`;
+
+  try {
+    db.prepare(
+      `INSERT INTO sitemap_entries (url, lastmod, discovered_at, last_scanned_at, scan_status)
+       VALUES (?, ?, ?, ?, 'empty')`
+    ).run(epUrl, '2026-12-15T16:00:00Z', '2026-12-15T16:00:00Z', '2026-12-15T16:05:00Z');
+
+    insertSitemapEntriesBatchDetailed([{ url: epUrl, lastmod: '2026-12-15T17:05:13Z' }]);
+
+    const row = db
+      .prepare('SELECT lastmod, last_scanned_at, scan_status FROM sitemap_entries WHERE url = ?')
+      .get(epUrl) as { lastmod: string; last_scanned_at: string | null; scan_status: string };
+
+    assert.equal(row.lastmod, '2026-12-15T17:05:13Z');
+    assert.equal(row.last_scanned_at, null);
+    assert.equal(row.scan_status, 'pending');
+  } finally {
+    db.prepare('DELETE FROM sitemap_entries WHERE url = ?').run(epUrl);
+  }
+});
+
 
