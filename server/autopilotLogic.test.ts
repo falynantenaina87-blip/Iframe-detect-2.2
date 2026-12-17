@@ -8,7 +8,7 @@ import {
   shouldRefreshSitemapsOnCycle,
   shouldSkipHydrationByCounts,
 } from './autopilotLogic.ts';
-import { db, getUrlsForExtraction, initSchema, insertSitemapEntriesBatchDetailed } from './db.ts';
+import { db, getUrlsForExtraction, initSchema, insertSitemapEntriesBatchDetailed, queryCatalogue } from './db.ts';
 
 test('parseSitemapSourceList parses multiple sites and direct XML sitemaps and deduplicates', () => {
   const parsed = parseSitemapSourceList([
@@ -253,5 +253,40 @@ test('insertSitemapEntriesBatchDetailed requeues empty/error entry when sitemap 
     db.prepare('DELETE FROM sitemap_entries WHERE url = ?').run(epUrl);
   }
 });
+
+test('queryCatalogue matches both straight and curly apostrophes consistently', () => {
+  initSchema();
+  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const url = `https://apostrophe-${stamp}.example/anime/returner-2/ep-11/`;
+  let insertedId: number | null = null;
+
+  try {
+    const info = db
+      .prepare(
+        `INSERT INTO films (media_type, titre, titre_serie, saison, episode, code_episode, slug, cle_tri, url_source)
+         VALUES ('anime', ?, ?, 1, 11, 'S01E11', ?, ?, ?)`
+      )
+      .run(
+        'A Returner’s Magic Test - 11 VOSTFR',
+        'A Returner’s Magic Test',
+        `a-returners-magic-test-${stamp}`,
+        `a-returners-magic-test-${stamp}#S01E11`,
+        url
+      );
+    insertedId = Number(info.lastInsertRowid);
+
+    const byStraight = queryCatalogue({ mode: 'fiches', search: "Returner's Magic Test" });
+    assert.equal(byStraight.total >= 1, true);
+    assert.equal((byStraight.items as Array<{ url_source: string }>).some((f) => f.url_source === url), true);
+
+    const byCurly = queryCatalogue({ mode: 'fiches', search: 'Returner’s Magic Test' });
+    assert.equal((byCurly.items as Array<{ url_source: string }>).some((f) => f.url_source === url), true);
+  } finally {
+    if (insertedId !== null) {
+      db.prepare('DELETE FROM films WHERE id = ?').run(insertedId);
+    }
+  }
+});
+
 
 

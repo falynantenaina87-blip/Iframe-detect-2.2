@@ -996,6 +996,16 @@ test('deduplicates repeated Madara title segments without corrupting real titles
   );
   assert.equal(extracted.titre_serie, 'Tokyo Revengers 4');
   assert.equal(extracted.episode, 11);
+
+  const returnerCurly = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/a-returners-magic-should-be-special-2/a-returners-magic-should-be-special-2-11-vostfr/',
+    'A Returner’s Magic Should Be Special 2 - 11 VOSTFR - 11',
+    ''
+  );
+  assert.equal(returnerCurly.titre_serie, "A Returner's Magic Should Be Special 2");
+  assert.equal(returnerCurly.titre, "A Returner's Magic Should Be Special 2 - 11 VOSTFR");
+  assert.equal(returnerCurly.episode, 11);
+  assert.equal(returnerCurly.code_episode, 'S01E11');
 });
 
 

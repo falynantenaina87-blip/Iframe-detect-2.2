@@ -18,7 +18,7 @@ import type {
   ZeroLecteursSampleItem,
   ZeroLecteursSummary,
 } from './types.ts';
-import { sortLecteursDeterministic } from './normalizer.ts';
+import { normalizeTypography, sortLecteursDeterministic } from './normalizer.ts';
 import {
   clampAutopilotSettings,
   normalizePlanTier,
@@ -186,6 +186,16 @@ export function initSchema(): void {
     db.exec(`ALTER TABLE sitemap_entries ADD COLUMN scan_status TEXT NOT NULL DEFAULT 'pending';`);
   }
   db.exec(`CREATE INDEX IF NOT EXISTS idx_sitemap_scan_queue ON sitemap_entries(last_scanned_at, discovered_at);`);
+
+  // Normalize typographic apostrophes (’ / ‘) in already-stored local titles so episodes never split
+  db.exec(`
+    UPDATE films
+    SET
+      titre = replace(replace(titre, '’', ''''), '‘', ''''),
+      titre_serie = replace(replace(titre_serie, '’', ''''), '‘', '''')
+    WHERE titre LIKE '%’%' OR titre LIKE '%‘%'
+       OR titre_serie LIKE '%’%' OR titre_serie LIKE '%‘%';
+  `);
 
   const defaultPlan = normalizePlanTier(process.env.RENDER_PLAN || 'auto');
   const defaultProfile = resolvePowerProfile(defaultPlan);
@@ -624,7 +634,7 @@ function escapeSqlLike(raw: string): string {
 }
 
 export function findAnimeUrlsInLocalDb(query: string, limit = 2000): string[] {
-  const trimmed = (query || '').trim().toLowerCase();
+  const trimmed = normalizeTypography(query).toLowerCase();
   if (!trimmed) return [];
 
   const titlePattern = `%${escapeSqlLike(trimmed)}%`;
@@ -666,8 +676,8 @@ export function findAnimeUrlsInLocalDb(query: string, limit = 2000): string[] {
     const filmRows = db
       .prepare(
         `SELECT url_source FROM films
-         WHERE lower(titre_serie) LIKE ? ESCAPE '\\'
-            OR lower(titre) LIKE ? ESCAPE '\\'
+         WHERE lower(replace(replace(titre_serie, '’', ''''), '‘', '''')) LIKE ? ESCAPE '\\'
+            OR lower(replace(replace(titre, '’', ''''), '‘', '''')) LIKE ? ESCAPE '\\'
             OR lower(slug) LIKE ? ESCAPE '\\'
             OR lower(url_source) LIKE ? ESCAPE '\\'
          ORDER BY saison ASC, episode ASC, id ASC
@@ -1154,7 +1164,7 @@ export function queryCatalogue(params: CatalogQueryParams): {
   const page = Math.max(1, params.page || 1);
   const offset = (page - 1) * pageSize;
 
-  const searchTerm = (params.search || '').trim();
+  const searchTerm = normalizeTypography(params.search || '');
   const mediaType = params.mediaType && params.mediaType !== 'all' ? params.mediaType : null;
   const langue = params.langue && params.langue !== 'all' ? params.langue : null;
 
@@ -1163,9 +1173,11 @@ export function queryCatalogue(params: CatalogQueryParams): {
     const args: Array<string | number> = [];
 
     if (searchTerm) {
-      where.push('(f.titre LIKE ? OR l.fournisseur LIKE ? OR l.url_iframe LIKE ? OR f.code_episode LIKE ?)');
+      where.push(
+        `(replace(replace(f.titre, '’', ''''), '‘', '''') LIKE ? OR replace(replace(f.titre_serie, '’', ''''), '‘', '''') LIKE ? OR l.fournisseur LIKE ? OR l.url_iframe LIKE ? OR f.code_episode LIKE ?)`
+      );
       const like = `%${searchTerm}%`;
-      args.push(like, like, like, like);
+      args.push(like, like, like, like, like);
     }
     if (mediaType) {
       where.push('f.media_type = ?');
@@ -1214,7 +1226,9 @@ export function queryCatalogue(params: CatalogQueryParams): {
   const args: Array<string | number> = [];
 
   if (searchTerm) {
-    where.push('(f.titre LIKE ? OR f.titre_serie LIKE ? OR f.code_episode LIKE ? OR f.url_source LIKE ?)');
+    where.push(
+      `(replace(replace(f.titre, '’', ''''), '‘', '''') LIKE ? OR replace(replace(f.titre_serie, '’', ''''), '‘', '''') LIKE ? OR f.code_episode LIKE ? OR f.url_source LIKE ?)`
+    );
     const like = `%${searchTerm}%`;
     args.push(like, like, like, like);
   }

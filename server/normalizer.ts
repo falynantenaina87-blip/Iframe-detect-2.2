@@ -203,8 +203,17 @@ export function deduplicateRepeatedTitleSegments(raw: string): string {
   return collapsed.join(' - ').trim();
 }
 
+export function normalizeTypography(raw: string): string {
+  return (raw || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/[\u00A0\u2007\u202F]/g, ' ')
+    .replace(/[’‘‛′`]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function cleanSeoTitle(raw: string): string {
-  let s = (raw || '').replace(/\s+/g, ' ').trim();
+  let s = normalizeTypography(raw);
   if (!s) return '';
 
   // 1. Strip leading SEO phrases (strict word boundaries + whitespace so titles like "Re:Zero" or "Regard" are never touched)
@@ -245,7 +254,7 @@ export function cleanSeoTitle(raw: string): string {
     if (s === before) break;
   }
 
-  return deduplicateRepeatedTitleSegments(s.replace(/\s+/g, ' ').trim());
+  return deduplicateRepeatedTitleSegments(normalizeTypography(s));
 }
 
 export function normalizeMediaMetadata(
