@@ -208,6 +208,7 @@ export function normalizeTypography(raw: string): string {
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/[\u00A0\u2007\u202F]/g, ' ')
     .replace(/[’‘‛′`]/g, "'")
+    .replace(/[\u2010-\u2015\u2212]/g, '-')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -234,6 +235,7 @@ export function cleanSeoTitle(raw: string): string {
   const trailingPatterns = [
     /\s*\|\s*[^|]+$/,
     /\s*(?:[-–—|]+\s*|\bsur\s+)(?:voiranime(?:\.[a-z]{2,6})?|voir(?:\.{2,3})?|anime-?sama|vostfree|neko-?sama|otakufr|french-?stream|ianime)(?:\b.*|\.{2,3}|$)/i,
+    /\s*\.(?:mp4|mkv|avi|webm|m3u8|mov|flv|wmv)\s*$/i,
     /\s*(?:[-–—|]+\s*)?(?:\ben\s+)?streaming(?:\s+(?:vf|vostfr|vosta|multi|vo|gratuit(?:ement)?|full\s*hd|hd|en\s+ligne))*\s*$/i,
     /\s*(?:[-–—|]+\s*)?(?:\ben\s+ligne|gratuitement|gratuit)\s*$/i,
     /\s*(?:[-–—|]+\s*)?(?:\ben\s+)?(?:full\s*hd|ultra\s*hd|1080p|720p|4k|uhd)\s*$/i,
@@ -320,10 +322,10 @@ export function normalizeMediaMetadata(
         lastPathSeg.toLowerCase() !== parentPathSeg.toLowerCase();
 
       const trailingEp =
-        workingTitle.match(/[-–:]\s*(\d{1,4})(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i) ||
+        workingTitle.match(/[-–—−:]\s*(\d{1,4})(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i) ||
         (hasDistinctEpisodeSeg
-          ? lastPathSeg.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)$/i) ||
-            lastPathSeg.match(/[-_](\d{1,4})$/i)
+          ? lastPathSeg.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:[-_.]?(?:mp4|mkv|avi|webm))?$/i) ||
+            lastPathSeg.match(/[-_](\d{1,4})(?:[-_.]?(?:mp4|mkv|avi|webm))?$/i)
           : null) ||
         (!isSeriesOverviewUrl && pathSegments.length >= 3
           ? workingTitle.match(/\s+(\d{1,4})\s+(?:vostfr|vf|vosta|multi|vo)\s*$/i)
@@ -380,10 +382,10 @@ export function normalizeMediaMetadata(
 
   // Series base title (pure title for TMDB poster matching & catalog grouping: no SEO, no episode, no (VF)/(VOSTFR))
   let titre_serie = cleanTitle
-    .replace(/\s*[-–:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
-    .replace(/\s*[-–:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
-    .replace(/\s*[-–:]\s*\d{1,4}\s*(?:vostfr|vf|vosta|multi|vo)?\s*$/i, '')
-    .replace(/\s*[-–:]?\s*s(?:aison|eason)\s*\d{1,2}\s*$/i, '')
+    .replace(/\s*[-–—−:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
+    .replace(/\s*[-–—−:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
+    .replace(/\s*[-–—−:]\s*\d{1,4}(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i, '')
+    .replace(/\s*[-–—−:]?\s*s(?:aison|eason)\s*\d{1,2}\s*$/i, '')
     .replace(/\s*\(\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*\)\s*$/i, '')
     .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
     .replace(/\s*\(\d{4}\)\s*$/, '')

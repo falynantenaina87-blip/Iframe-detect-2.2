@@ -18,7 +18,7 @@ import type {
   ZeroLecteursSampleItem,
   ZeroLecteursSummary,
 } from './types.ts';
-import { normalizeTypography, sortLecteursDeterministic } from './normalizer.ts';
+import { normalizeMediaMetadata, normalizeTypography, slugify, sortLecteursDeterministic } from './normalizer.ts';
 import {
   clampAutopilotSettings,
   normalizePlanTier,
@@ -196,6 +196,59 @@ export function initSchema(): void {
     WHERE titre LIKE '%’%' OR titre LIKE '%‘%'
        OR titre_serie LIKE '%’%' OR titre_serie LIKE '%‘%';
   `);
+
+  // Normalize typographic dashes (– / — / −) and trailing video file extensions (.mp4, .mkv, etc.) in existing local rows
+  const dirtyFilms = db
+    .prepare(
+      `SELECT id, url_source, titre, titre_serie, code_episode, slug, cle_tri
+       FROM films
+       WHERE titre LIKE '%–%' OR titre LIKE '%—%' OR titre LIKE '%−%'
+          OR titre_serie LIKE '%–%' OR titre_serie LIKE '%—%' OR titre_serie LIKE '%−%'
+          OR lower(titre) LIKE '%.mp4' OR lower(titre) LIKE '%.mkv' OR lower(titre) LIKE '%.avi'
+          OR lower(titre) LIKE '%.webm' OR lower(titre) LIKE '%.m3u8'
+          OR lower(titre_serie) LIKE '%.mp4' OR lower(titre_serie) LIKE '%.mkv' OR lower(titre_serie) LIKE '%.avi'
+          OR lower(titre_serie) LIKE '%.webm' OR lower(titre_serie) LIKE '%.m3u8'`
+    )
+    .all() as Array<{
+    id: number;
+    url_source: string;
+    titre: string;
+    titre_serie: string;
+    code_episode: string;
+    slug: string;
+    cle_tri: string;
+  }>;
+
+  if (dirtyFilms.length > 0) {
+    const updateFilmMeta = db.prepare(`
+      UPDATE films
+      SET titre = ?, titre_serie = ?, slug = ?, cle_tri = ?
+      WHERE id = ?
+    `);
+    db.exec('BEGIN');
+    try {
+      for (const row of dirtyFilms) {
+        const normalized = normalizeMediaMetadata(row.url_source, row.titre, '');
+        const nextTitre = normalized.titre || row.titre;
+        const nextSerie = normalized.titre_serie || row.titre_serie;
+        const nextCode = row.code_episode || normalized.code_episode;
+        const nextSlug = slugify(`${nextSerie}${nextCode ? `-${nextCode}` : ''}`) || row.slug;
+        const nextCleTri = `${slugify(nextSerie)}#${nextCode || '0000'}`;
+        if (
+          nextTitre !== row.titre ||
+          nextSerie !== row.titre_serie ||
+          nextSlug !== row.slug ||
+          nextCleTri !== row.cle_tri
+        ) {
+          updateFilmMeta.run(nextTitre, nextSerie, nextSlug, nextCleTri, row.id);
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
 
   const defaultPlan = normalizePlanTier(process.env.RENDER_PLAN || 'auto');
   const defaultProfile = resolvePowerProfile(defaultPlan);

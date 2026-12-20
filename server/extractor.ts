@@ -621,15 +621,16 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
   ).trim();
   const docTitle = ($('title').first().text() || '').trim();
   const h1IsUsable = Boolean(h1Title && !/^(?:voiranime|accueil|home)$/i.test(h1Title));
+  const cleanedH1 = cleanSeoTitle(h1Title);
   const cleanedOg = cleanSeoTitle(ogTitle);
   const cleanedDoc = cleanSeoTitle(docTitle);
   const hasEpisodeCue = (t: string) =>
-    /(?:episode|chapitre|ep)\s*\d+|\bs\d+\s*e\d+|[-–:]\s*\d{1,4}(?:\s*(?:vostfr|vf|vosta|multi|vo))?\s*$/i.test(t);
+    /(?:episode|chapitre|ep)\s*\d+|\bs\d+\s*e\d+|[-–—−:]\s*\d{1,4}(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i.test(t);
   const ogHasSeoPrefix = /^(?:regarder|voir|visionner|streaming|t[eé]l[eé]charger|watch)\b/i.test(ogTitle);
 
   let rawTitle = '';
-  if (h1IsUsable && hasEpisodeCue(h1Title)) {
-    rawTitle = h1Title;
+  if (h1IsUsable && hasEpisodeCue(cleanedH1)) {
+    rawTitle = cleanedH1;
   } else if (cleanedOg && hasEpisodeCue(cleanedOg)) {
     rawTitle = cleanedOg;
   } else if (cleanedDoc && hasEpisodeCue(cleanedDoc)) {

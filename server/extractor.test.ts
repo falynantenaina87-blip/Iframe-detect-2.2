@@ -1008,4 +1008,165 @@ test('deduplicates repeated Madara title segments without corrupting real titles
   assert.equal(returnerCurly.code_episode, 'S01E11');
 });
 
+test('normalizes typographic dashes and strips trailing video file extensions without breaking series grouping', async () => {
+  const vf10 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/vertex-force/vertex-force-10-vostfr-mp4/',
+    'Vertex Force \u2013 10 VOSTFR.mp4',
+    ''
+  );
+  assert.equal(vf10.titre_serie, 'Vertex Force');
+  assert.equal(vf10.titre, 'Vertex Force - 10 VOSTFR');
+  assert.equal(vf10.saison, 1);
+  assert.equal(vf10.episode, 10);
+  assert.equal(vf10.code_episode, 'S01E10');
+
+  const vf11 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/vertex-force/vertex-force-11-vostfr-mp4/',
+    'Vertex Force \u2013 11 VOSTFR.mp4',
+    ''
+  );
+  assert.equal(vf11.titre_serie, 'Vertex Force');
+  assert.equal(vf11.titre, 'Vertex Force - 11 VOSTFR');
+  assert.equal(vf11.episode, 11);
+  assert.equal(vf11.code_episode, 'S01E11');
+
+  for (const dash of ['\u2013', '\u2014', '\u2212']) {
+    const vf12 = normalizeMediaMetadata(
+      'https://voiranime.cx/anime/vertex-force/vertex-force-12-vostfr/',
+      `Vertex Force ${dash} 12 VOSTFR`,
+      ''
+    );
+    assert.equal(vf12.titre_serie, 'Vertex Force');
+    assert.equal(vf12.titre, 'Vertex Force - 12 VOSTFR');
+    assert.equal(vf12.episode, 12);
+    assert.equal(vf12.code_episode, 'S01E12');
+  }
+
+  const mkv = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/vertex-force/vertex-force-09-vf/',
+    'Vertex Force \u2014 09 (VF).mkv',
+    ''
+  );
+  assert.equal(mkv.titre_serie, 'Vertex Force');
+  assert.equal(mkv.titre, 'Vertex Force - 09 (VF)');
+  assert.equal(mkv.episode, 9);
+  assert.equal(mkv.code_episode, 'S01E09');
+
+  const extracted = extractPlayersFromHtml(
+    `<!doctype html><html><head><title>Vertex Force</title></head><body>
+      <h1 id="chapter-heading">Vertex Force \u2013 11 VOSTFR.mp4</h1>
+      <iframe src="https://vidmoly.test/embed-vf11.html"></iframe>
+    </body></html>`,
+    'https://voiranime.cx/anime/vertex-force/vertex-force-11-vostfr-mp4/'
+  );
+  assert.equal(extracted.titre_serie, 'Vertex Force');
+  assert.equal(extracted.titre, 'Vertex Force - 11 VOSTFR');
+  assert.equal(extracted.episode, 11);
+
+  assert.equal(cleanSeoTitle('Regarder Vertex Force \u2013 11 VOSTFR.mp4 en HD sur Voiranime'), 'Vertex Force - 11 VOSTFR');
+  assert.equal(cleanSeoTitle('Re\u2011Zero kara Hajimeru Isekai Seikatsu'), 'Re-Zero kara Hajimeru Isekai Seikatsu');
+  assert.equal(cleanSeoTitle('Mob Psycho 100 \u2013 12 VOSTFR.webm'), 'Mob Psycho 100 - 12 VOSTFR');
+
+  // Verify SQLite startup migration repairs existing dirty rows cleanly
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDbPath = path.join(os.tmpdir(), `mediaindex-dash-test-${process.pid}-${Date.now()}.db`);
+  const prevDbPath = process.env.SQLITE_DB_PATH;
+  process.env.SQLITE_DB_PATH = tmpDbPath;
+  try {
+    const seedDb = new DatabaseSync(tmpDbPath);
+    seedDb.exec(`
+      CREATE TABLE films (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        media_type TEXT NOT NULL DEFAULT 'anime',
+        titre TEXT NOT NULL,
+        titre_serie TEXT NOT NULL DEFAULT '',
+        saison INTEGER NOT NULL DEFAULT 0,
+        episode INTEGER NOT NULL DEFAULT 0,
+        code_episode TEXT NOT NULL DEFAULT '',
+        annee INTEGER,
+        slug TEXT NOT NULL DEFAULT '',
+        cle_tri TEXT NOT NULL DEFAULT '',
+        tmdb_id TEXT,
+        url_source TEXT NOT NULL UNIQUE,
+        lastmod TEXT,
+        date_ajout TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE lecteurs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        film_id INTEGER NOT NULL,
+        nom_serveur TEXT NOT NULL,
+        fournisseur TEXT NOT NULL,
+        langue TEXT NOT NULL DEFAULT 'Inconnue',
+        qualite TEXT NOT NULL DEFAULT 'Inconnue',
+        url_iframe TEXT NOT NULL,
+        statut TEXT NOT NULL DEFAULT 'ok',
+        date_verification TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(film_id, url_iframe)
+      );
+      CREATE TABLE sitemap_entries (
+        url TEXT PRIMARY KEY,
+        lastmod TEXT,
+        discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_scanned_at TEXT,
+        scan_status TEXT NOT NULL DEFAULT 'pending'
+      );
+      CREATE TABLE robot_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        level TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE autopilot_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        interval_seconds REAL NOT NULL DEFAULT 3600,
+        concurrency INTEGER NOT NULL DEFAULT 4,
+        delay_ms INTEGER NOT NULL DEFAULT 250,
+        power_plan TEXT NOT NULL DEFAULT 'auto',
+        sitemap_refresh_enabled INTEGER NOT NULL DEFAULT 1,
+        sitemap_urls TEXT NOT NULL DEFAULT '',
+        last_run_at TEXT,
+        last_status TEXT
+      );
+    `);
+    seedDb
+      .prepare(
+        `INSERT INTO films (media_type, titre, titre_serie, saison, episode, code_episode, slug, cle_tri, url_source)
+         VALUES ('anime', ?, ?, 1, 11, 'S01E11', 'vertex-force-11-vostfr-mp4-s01e11', 'vertex-force-11-vostfr-mp4#S01E11', ?)`
+      )
+      .run(
+        'Vertex Force \u2013 11 VOSTFR.mp4',
+        'Vertex Force \u2013 11 VOSTFR.mp4',
+        'https://voiranime.cx/anime/vertex-force/vertex-force-11-vostfr-mp4/'
+      );
+    seedDb.close();
+
+    const dbMod = await import(`./db.ts?dash=${Date.now()}`);
+    dbMod.initSchema();
+    const repaired = dbMod.db
+      .prepare(`SELECT titre, titre_serie, slug, cle_tri FROM films WHERE code_episode = 'S01E11'`)
+      .get() as { titre: string; titre_serie: string; slug: string; cle_tri: string };
+    assert.equal(repaired.titre, 'Vertex Force - 11 VOSTFR');
+    assert.equal(repaired.titre_serie, 'Vertex Force');
+    assert.equal(repaired.slug, 'vertex-force-s01e11');
+    assert.equal(repaired.cle_tri, 'vertex-force#S01E11');
+    dbMod.db.close();
+  } finally {
+    if (prevDbPath === undefined) delete process.env.SQLITE_DB_PATH;
+    else process.env.SQLITE_DB_PATH = prevDbPath;
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${tmpDbPath}${suffix}`);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+});
+
 
