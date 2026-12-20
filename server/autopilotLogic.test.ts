@@ -9,6 +9,7 @@ import {
   shouldSkipHydrationByCounts,
 } from './autopilotLogic.ts';
 import { db, getUrlsForExtraction, initSchema, insertSitemapEntriesBatchDetailed, queryCatalogue } from './db.ts';
+import { getSupabaseSchemaSql, isSitemapSyncSkipped } from './supabase.ts';
 
 test('parseSitemapSourceList parses multiple sites and direct XML sitemaps and deduplicates', () => {
   const parsed = parseSitemapSourceList([
@@ -287,6 +288,45 @@ test('queryCatalogue matches both straight and curly apostrophes consistently', 
     }
   }
 });
+
+test('isSitemapSyncSkipped defaults to true and only disables when explicitly set to false', () => {
+  const prev = process.env.SKIP_SUPABASE_SITEMAP_SYNC;
+  try {
+    delete process.env.SKIP_SUPABASE_SITEMAP_SYNC;
+    assert.equal(isSitemapSyncSkipped(), true);
+
+    process.env.SKIP_SUPABASE_SITEMAP_SYNC = 'true';
+    assert.equal(isSitemapSyncSkipped(), true);
+
+    process.env.SKIP_SUPABASE_SITEMAP_SYNC = 'false';
+    assert.equal(isSitemapSyncSkipped(), false);
+  } finally {
+    if (prev === undefined) {
+      delete process.env.SKIP_SUPABASE_SITEMAP_SYNC;
+    } else {
+      process.env.SKIP_SUPABASE_SITEMAP_SYNC = prev;
+    }
+  }
+});
+
+test('getSupabaseSchemaSql removes the 7 redundant indexes while keeping PKs and UNIQUE constraints', () => {
+  const sql = getSupabaseSchemaSql();
+  const removed = [
+    'CREATE INDEX IF NOT EXISTS idx_films_url_source',
+    'CREATE INDEX IF NOT EXISTS idx_films_media_type_id',
+    'CREATE INDEX IF NOT EXISTS idx_films_cle_tri',
+    'CREATE INDEX IF NOT EXISTS idx_films_serie_saison_ep',
+    'CREATE INDEX IF NOT EXISTS idx_lecteurs_film_statut',
+    'CREATE INDEX IF NOT EXISTS idx_lecteurs_film_date',
+    'CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite',
+  ];
+  for (const stmt of removed) {
+    assert.equal(sql.includes(stmt), false, `Should not include removed index statement: ${stmt}`);
+  }
+  assert.equal(sql.includes('url_source TEXT NOT NULL UNIQUE'), true);
+  assert.equal(sql.includes('UNIQUE(film_id, url_iframe)'), true);
+});
+
 
 
 

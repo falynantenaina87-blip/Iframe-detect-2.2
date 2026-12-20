@@ -39,6 +39,14 @@ export function getSupabaseConfig(): {
   };
 }
 
+/**
+ * Defaults to true so sitemap_entries (~58 MB+) stays strictly in local SQLite
+ * and is neither hydrated from nor pushed to Supabase unless explicitly set to 'false'.
+ */
+export function isSitemapSyncSkipped(): boolean {
+  return process.env.SKIP_SUPABASE_SITEMAP_SYNC !== 'false';
+}
+
 function getHeaders(key: string, extra: Record<string, string> = {}): Record<string, string> {
   return {
     apikey: key,
@@ -206,6 +214,8 @@ export async function hydrateFromSupabase(callbacks: {
   let sitemapLoaded = 0;
   let aborted = false;
 
+  const skipSitemapSync = isSitemapSyncSkipped();
+
   // Lightweight HEAD count pre-check (< 1 KB): skip downloading 100+ MB if local SQLite is already up to date
   try {
     const localCounts = getLocalCounts();
@@ -213,20 +223,22 @@ export async function hydrateFromSupabase(callbacks: {
       const [rFilms, rLecteurs, rSitemap] = await Promise.all([
         fetchRemoteCount(cfg.url, cfg.key, 'films'),
         fetchRemoteCount(cfg.url, cfg.key, 'lecteurs'),
-        (async () => {
-          try {
-            const r = await fetch(`${cfg.url}/rest/v1/sitemap_entries?select=url&limit=1`, {
-              method: 'HEAD',
-              headers: getHeaders(cfg.key, { Prefer: 'count=exact' }),
-              signal: AbortSignal.timeout(8000),
-            });
-            const range = r.headers.get('content-range');
-            const n = parseInt(range?.split('/')[1] || '', 10);
-            return Number.isFinite(n) ? n : null;
-          } catch {
-            return null;
-          }
-        })(),
+        skipSitemapSync
+          ? Promise.resolve(0)
+          : (async () => {
+              try {
+                const r = await fetch(`${cfg.url}/rest/v1/sitemap_entries?select=url&limit=1`, {
+                  method: 'HEAD',
+                  headers: getHeaders(cfg.key, { Prefer: 'count=exact' }),
+                  signal: AbortSignal.timeout(8000),
+                });
+                const range = r.headers.get('content-range');
+                const n = parseInt(range?.split('/')[1] || '', 10);
+                return Number.isFinite(n) ? n : null;
+              } catch {
+                return null;
+              }
+            })(),
       ]);
       if (
         shouldSkipHydrationByCounts(localCounts, {
@@ -284,37 +296,44 @@ export async function hydrateFromSupabase(callbacks: {
     if (batchLen < PAGE_SIZE) break;
   }
 
-  // 2. Hydrate sitemap_entries BEFORE lecteurs so sitemap queue is always restored even on 512MB plans
-  let lastSitemapUrl: string | null = null;
-  while (!aborted) {
-    if (maybeRunGcAndCheckCircuitBreaker(callbacks.onLog, gcMb, breakerMb)) {
-      aborted = true;
-      break;
+  // 2. Hydrate sitemap_entries BEFORE lecteurs unless SKIP_SUPABASE_SITEMAP_SYNC is active (default true)
+  if (skipSitemapSync) {
+    callbacks.onLog(
+      'info',
+      'Restauration sitemap_entries ignorée (SKIP_SUPABASE_SITEMAP_SYNC=true — gérée uniquement en SQLite local).'
+    );
+  } else {
+    let lastSitemapUrl: string | null = null;
+    while (!aborted) {
+      if (maybeRunGcAndCheckCircuitBreaker(callbacks.onLog, gcMb, breakerMb)) {
+        aborted = true;
+        break;
+      }
+      const filter = lastSitemapUrl ? `&url=gt.${encodeURIComponent(lastSitemapUrl)}` : '';
+      const endpoint = `${cfg.url}/rest/v1/sitemap_entries?select=url,lastmod${filter}&order=url.asc&limit=${PAGE_SIZE}`;
+      const res = await fetch(endpoint, {
+        headers: getHeaders(cfg.key),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) throw new Error(`Hydratation sitemap HTTP ${res.status}`);
+      let rows = (await res.json()) as Array<{ url: string; lastmod: string | null }>;
+      if (!Array.isArray(rows) || rows.length === 0) break;
+
+      lastSitemapUrl = rows[rows.length - 1].url;
+      insertSitemapEntriesBatch(rows);
+      sitemapLoaded += rows.length;
+      const batchLen = rows.length;
+      rows.length = 0;
+
+      callbacks.onProgress({
+        films: filmsLoaded,
+        lecteurs: lecteursLoaded,
+        sitemap: sitemapLoaded,
+        message: `Restauration sitemap (${sitemapLoaded})…`,
+      });
+      await yieldEventLoop();
+      if (batchLen < PAGE_SIZE) break;
     }
-    const filter = lastSitemapUrl ? `&url=gt.${encodeURIComponent(lastSitemapUrl)}` : '';
-    const endpoint = `${cfg.url}/rest/v1/sitemap_entries?select=url,lastmod${filter}&order=url.asc&limit=${PAGE_SIZE}`;
-    const res = await fetch(endpoint, {
-      headers: getHeaders(cfg.key),
-      signal: AbortSignal.timeout(15000),
-    });
-    if (!res.ok) throw new Error(`Hydratation sitemap HTTP ${res.status}`);
-    let rows = (await res.json()) as Array<{ url: string; lastmod: string | null }>;
-    if (!Array.isArray(rows) || rows.length === 0) break;
-
-    lastSitemapUrl = rows[rows.length - 1].url;
-    insertSitemapEntriesBatch(rows);
-    sitemapLoaded += rows.length;
-    const batchLen = rows.length;
-    rows.length = 0;
-
-    callbacks.onProgress({
-      films: filmsLoaded,
-      lecteurs: lecteursLoaded,
-      sitemap: sitemapLoaded,
-      message: `Restauration sitemap (${sitemapLoaded})…`,
-    });
-    await yieldEventLoop();
-    if (batchLen < PAGE_SIZE) break;
   }
 
   markExistingFilmsAsScanned();
@@ -1177,6 +1196,7 @@ export async function pushFilmsAndLecteursToSupabase(
 export async function pushSitemapBatchToSupabase(
   entries: Array<{ url: string; lastmod: string | null }>
 ): Promise<void> {
+  if (isSitemapSyncSkipped()) return;
   const cfg = getSupabaseConfig();
   if (!cfg.configured || entries.length === 0) return;
 
@@ -1213,14 +1233,15 @@ export async function fullSyncLocalToSupabase(
 
   resetRemoteStateIfNeeded(cfg.url);
 
+  const skipSitemapSync = isSitemapSyncSkipped();
   const counts = getLocalCounts();
-  const grandTotal = Math.max(1, counts.films + counts.lecteurs + counts.sitemap_entries);
+  const grandTotal = Math.max(1, counts.films + counts.lecteurs + (skipSitemapSync ? 0 : counts.sitemap_entries));
   let totalProcessed = 0;
 
   options?.onProgress?.(
     0,
     grandTotal,
-    `Étape 1/3 · Fiches : 0 / ${counts.films}`
+    `Étape 1/${skipSitemapSync ? 2 : 3} · Fiches : 0 / ${counts.films}`
   );
 
   let filmsScanned = 0;
@@ -1315,35 +1336,45 @@ export async function fullSyncLocalToSupabase(
 
   let sitemapScanned = 0;
   let sitemapSynced = 0;
-  let lastUrl = '';
-  while (true) {
-    if (options?.waitIfPausedOrStopped && (await options.waitIfPausedOrStopped())) break;
-    const batch = db
-      .prepare('SELECT url, lastmod FROM sitemap_entries WHERE url > ? ORDER BY url ASC LIMIT 500')
-      .all(lastUrl) as Array<{ url: string; lastmod: string | null }>;
-    if (batch.length === 0) break;
-    lastUrl = batch[batch.length - 1].url;
-    try {
-      await pushSitemapBatchToSupabase(batch);
-      sitemapSynced += batch.length;
-    } catch (err) {
-      onLog('warn', `Lot sitemap ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
-    }
-    sitemapScanned += batch.length;
-    totalProcessed += batch.length;
-    options?.onProgress?.(
-      totalProcessed,
-      grandTotal,
-      `Étape 3/3 · Sitemap : ${sitemapScanned} / ${counts.sitemap_entries}`
+  if (skipSitemapSync) {
+    onLog(
+      'info',
+      'Synchro sitemap_entries vers Supabase ignorée (SKIP_SUPABASE_SITEMAP_SYNC=true — stockage local SQLite uniquement).'
     );
-    await yieldEventLoop();
+  } else {
+    let lastUrl = '';
+    while (true) {
+      if (options?.waitIfPausedOrStopped && (await options.waitIfPausedOrStopped())) break;
+      const batch = db
+        .prepare('SELECT url, lastmod FROM sitemap_entries WHERE url > ? ORDER BY url ASC LIMIT 500')
+        .all(lastUrl) as Array<{ url: string; lastmod: string | null }>;
+      if (batch.length === 0) break;
+      lastUrl = batch[batch.length - 1].url;
+      try {
+        await pushSitemapBatchToSupabase(batch);
+        sitemapSynced += batch.length;
+      } catch (err) {
+        onLog('warn', `Lot sitemap ignoré après échec : ${err instanceof Error ? err.message : 'erreur'}`);
+      }
+      sitemapScanned += batch.length;
+      totalProcessed += batch.length;
+      options?.onProgress?.(
+        totalProcessed,
+        grandTotal,
+        `Étape 3/3 · Sitemap : ${sitemapScanned} / ${counts.sitemap_entries}`
+      );
+      await yieldEventLoop();
+    }
   }
 
   const errSummary =
     filmErrors > 0 || lecteurErrors > 0 ? ` (${filmErrors + lecteurErrors} lot(s) en erreur)` : '';
+  const sitemapSummary = skipSitemapSync
+    ? 'sitemap gardé en local'
+    : `${sitemapSynced} URLs vérifiées`;
   onLog(
     filmErrors > 0 || lecteurErrors > 0 ? 'warn' : 'success',
-    `Synchronisation complète terminée : +${filmsUploaded} fiches, +${lecteursUploaded} lecteurs, ${sitemapSynced} URLs vérifiées${errSummary}.`
+    `Synchronisation complète terminée : +${filmsUploaded} fiches, +${lecteursUploaded} lecteurs, ${sitemapSummary}${errSummary}.`
   );
 
   return { filmsSynced: filmsUploaded, lecteursSynced: lecteursUploaded, sitemapSynced };
@@ -1387,13 +1418,10 @@ CREATE TABLE IF NOT EXISTS public.sitemap_entries (
   discovered_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_films_url_source ON public.films(url_source);
-CREATE INDEX IF NOT EXISTS idx_films_media_type_id ON public.films(media_type, id);
-CREATE INDEX IF NOT EXISTS idx_films_cle_tri ON public.films(cle_tri);
-CREATE INDEX IF NOT EXISTS idx_films_serie_saison_ep ON public.films(titre_serie, saison, episode);
-CREATE INDEX IF NOT EXISTS idx_lecteurs_film_statut ON public.lecteurs(film_id, statut);
-CREATE INDEX IF NOT EXISTS idx_lecteurs_film_date ON public.lecteurs(film_id, date_verification);
-CREATE INDEX IF NOT EXISTS idx_lecteurs_qualite ON public.lecteurs(qualite);
+-- Les index secondaires redondants (idx_films_url_source, idx_films_media_type_id, idx_films_cle_tri,
+-- idx_films_serie_saison_ep, idx_lecteurs_film_statut, idx_lecteurs_film_date, idx_lecteurs_qualite)
+-- ont été retirés pour économiser l'espace Supabase Gratuit (500 Mo). Les contraintes UNIQUE et PK
+-- (films_pkey, UNIQUE(url_source), lecteurs_pkey, UNIQUE(film_id, url_iframe)) restent intactes.
 
 CREATE OR REPLACE VIEW public.catalogue_complet AS
 SELECT

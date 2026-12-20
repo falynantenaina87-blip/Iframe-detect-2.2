@@ -25,6 +25,7 @@ import {
   fetchRemoteZeroLecteurFilms,
   getSupabaseConfig,
   getSupabaseSchemaSql,
+  isSitemapSyncSkipped,
   testSupabaseConnection,
 } from './server/supabase.ts';
 import { isDemoUrl, validateExternalUrl } from './server/normalizer.ts';
@@ -595,6 +596,12 @@ app.get('/api/deploy/info', (_req, res) => {
       required: false,
       description: 'Mettre à true sur Supabase Gratuit (5 Go) pour éviter de re-télécharger toute la base à chaque redémarrage.',
     },
+    {
+      key: 'SKIP_SUPABASE_SITEMAP_SYNC',
+      configured: isSitemapSyncSkipped(),
+      required: false,
+      description: 'Actif par défaut (true) : garde sitemap_entries uniquement en SQLite local pour économiser ~58 Mo sur Supabase.',
+    },
   ];
 
   const cfg = getAutopilotConfig();
@@ -613,6 +620,7 @@ app.get('/api/deploy/info', (_req, res) => {
     renderEnv: Boolean(process.env.RENDER),
     nodeOptions: safeNodeOpts,
     skipInitialHydration: process.env.SKIP_INITIAL_HYDRATION === 'true',
+    skipSupabaseSitemapSync: isSitemapSyncSkipped(),
     powerProfile,
   });
 });

@@ -70,6 +70,7 @@ import {
   getRssMb,
   getSupabaseConfig,
   hydrateFromSupabase,
+  isSitemapSyncSkipped,
   pushFilmsAndLecteursToSupabase,
   pushSitemapBatchToSupabase,
 } from './supabase.ts';
@@ -999,7 +1000,7 @@ class RobotManager {
               const batchStats = insertSitemapEntriesBatchDetailed(chunk, { deferPendingCountInvalidation: true });
               totalInserted += batchStats.processed;
               totalNewlyAdded += batchStats.newlyInserted;
-              if (supabaseConfigured && batchStats.newEntries.length > 0 && !this.stopRequested) {
+              if (supabaseConfigured && !isSitemapSyncSkipped() && batchStats.newEntries.length > 0 && !this.stopRequested) {
                 try {
                   await pushSitemapBatchToSupabase(batchStats.newEntries);
                 } catch (sbErr) {
@@ -1056,7 +1057,7 @@ class RobotManager {
               const newlyAddedMedia = insertNewDiscoveredSitemapUrls(mediaPages);
               totalInserted += newlyAddedMedia.length;
               totalNewlyAdded += newlyAddedMedia.length;
-              if (supabaseConfigured && newlyAddedMedia.length > 0 && !this.stopRequested) {
+              if (supabaseConfigured && !isSitemapSyncSkipped() && newlyAddedMedia.length > 0 && !this.stopRequested) {
                 try {
                   await pushSitemapBatchToSupabase(newlyAddedMedia.map((url) => ({ url, lastmod: null })));
                 } catch {
@@ -1079,7 +1080,7 @@ class RobotManager {
                     if (added.length > 0) {
                       totalInserted += added.length;
                       totalNewlyAdded += added.length;
-                      if (supabaseConfigured && !this.stopRequested) {
+                      if (supabaseConfigured && !isSitemapSyncSkipped() && !this.stopRequested) {
                         try {
                           await pushSitemapBatchToSupabase(added.map((url) => ({ url, lastmod: null })));
                         } catch {
