@@ -1169,4 +1169,283 @@ test('normalizes typographic dashes and strips trailing video file extensions wi
   }
 });
 
+test('handles Bleach double episodes (AxB), Diamond no Ace season formats, specials, and false positives', async () => {
+  // Cas A — Bleach double episodes (must NEVER become S52E53, S68E69, S73E74, S75E76)
+  for (const [label, expectedEp] of [
+    ['052x053', 52],
+    ['52x53', 52],
+    ['068x069', 68],
+    ['073x074', 73],
+    ['075x076', 75],
+    ['52-53', 52],
+    ['52 & 53', 52],
+    ['52+53', 52],
+  ] as const) {
+    const res = normalizeMediaMetadata(
+      `https://voiranime.cx/anime/bleach/bleach-${String(expectedEp)}-vostfr/`,
+      `Bleach - ${label} VOSTFR`,
+      ''
+    );
+    assert.equal(res.titre_serie, 'Bleach', label);
+    assert.equal(res.saison, 1, label);
+    assert.equal(res.episode, expectedEp, label);
+    assert.equal(res.code_episode, `S01E${expectedEp}`, label);
+  }
+
+  // Double episode inside an explicit Season 2 keeps season = 2
+  const bleachS2Double = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/bleach-saison-2/bleach-52x53-vostfr/',
+    'Bleach Saison 2 - 52x53 VOSTFR',
+    ''
+  );
+  assert.equal(bleachS2Double.saison, 2);
+  assert.equal(bleachS2Double.episode, 52);
+  assert.equal(bleachS2Double.code_episode, 'S02E52');
+  assert.equal(bleachS2Double.titre_serie, 'Bleach');
+
+  // Classic TV SxE notation still works (2x03 -> S02E03)
+  const classicTv = normalizeMediaMetadata(
+    'https://site.example/series/severance/2x03',
+    'Severance 2x03',
+    ''
+  );
+  assert.equal(classicTv.saison, 2);
+  assert.equal(classicTv.episode, 3);
+  assert.equal(classicTv.code_episode, 'S02E03');
+
+  // Cas B — Diamond no Ace / (Saison X) / [Saison X] / Second Season / Act II / ordinals / Roman numerals
+  const aceS1 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/diamond-no-ace/ace-of-diamond-01-vostfr/',
+    'Ace of Diamond (Saison 1) - 01 VOSTFR',
+    ''
+  );
+  assert.equal(aceS1.titre_serie, 'Ace of Diamond');
+  assert.equal(aceS1.saison, 1);
+  assert.equal(aceS1.episode, 1);
+  assert.equal(aceS1.code_episode, 'S01E01');
+
+  const dnaS2 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/diamond-no-ace-second-season/diamond-no-ace-05-vostfr/',
+    'Diamond no Ace Second Season - 05 VOSTFR',
+    ''
+  );
+  assert.equal(dnaS2.titre_serie, 'Diamond no Ace');
+  assert.equal(dnaS2.saison, 2);
+  assert.equal(dnaS2.episode, 5);
+  assert.equal(dnaS2.code_episode, 'S02E05');
+
+  const dnaBracket = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/diamond-no-ace/diamond-no-ace-07-vostfr/',
+    'Diamond no Ace [Saison 2] - 07 VOSTFR',
+    ''
+  );
+  assert.equal(dnaBracket.titre_serie, 'Diamond no Ace');
+  assert.equal(dnaBracket.saison, 2);
+  assert.equal(dnaBracket.episode, 7);
+
+  const dnaAct2 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/ace-of-diamond-act-ii/ace-of-diamond-act-ii-10-vostfr/',
+    'Ace of Diamond Act II - 10 VOSTFR',
+    ''
+  );
+  assert.equal(dnaAct2.titre_serie, 'Ace of Diamond');
+  assert.equal(dnaAct2.saison, 2);
+  assert.equal(dnaAct2.episode, 10);
+
+  const aot3p2 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/attack-on-titan-3rd-season-part-2/episode-04/',
+    'Attack on Titan 3rd Season Part 2 - 04 VOSTFR',
+    ''
+  );
+  assert.equal(aot3p2.titre_serie, 'Attack on Titan');
+  assert.equal(aot3p2.saison, 3);
+  assert.equal(aot3p2.episode, 4);
+
+  const aotFinal = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/attack-on-titan-final-season/episode-01/',
+    'Attack on Titan Final Season - 01 VOSTFR',
+    ''
+  );
+  assert.equal(aotFinal.titre_serie, 'Attack on Titan');
+  assert.equal(aotFinal.saison, 1);
+  assert.equal(aotFinal.episode, 1);
+
+  const overlord3 = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/overlord-iii/overlord-iii-05-vostfr/',
+    'Overlord III - 05 VOSTFR',
+    ''
+  );
+  assert.equal(overlord3.titre_serie, 'Overlord');
+  assert.equal(overlord3.saison, 3);
+  assert.equal(overlord3.episode, 5);
+
+  // False-positive guard titles must keep their real names and stay in saison = 1
+  for (const [title, expectedSerie, expectedEp] of [
+    ['Mob Psycho 100 - 12 VOSTFR', 'Mob Psycho 100', 12],
+    ['Kaiju No. 8 - 05 VOSTFR', 'Kaiju No. 8', 5],
+    ['86 - 03 VOSTFR', '86', 3],
+    ['3-gatsu no Lion - 07 VOSTFR', '3-gatsu no Lion', 7],
+    ['Code 002 - 01 VOSTFR', 'Code 002', 1],
+    ['Area 88 - 04 VOSTFR', 'Area 88', 4],
+    ['Steins;Gate 0 - 09 VOSTFR', 'Steins;Gate 0', 9],
+    ['Re:Zero - 15 VOSTFR', 'Re:Zero', 15],
+    ['Fate/Zero - 02 VOSTFR', 'Fate/Zero', 2],
+    ['Darling in the FranXX - 11 VOSTFR', 'Darling in the FranXX', 11],
+  ] as const) {
+    const slug = expectedSerie.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    const res = normalizeMediaMetadata(
+      `https://voiranime.cx/anime/${slug}/${slug}-${String(expectedEp).padStart(2, '0')}-vostfr/`,
+      title,
+      ''
+    );
+    assert.equal(res.titre_serie, expectedSerie, title);
+    assert.equal(res.saison, 1, title);
+    assert.equal(res.episode, expectedEp, title);
+  }
+
+  // Specials, OVAs, decimal episodes, Episode 0 -> saison = 0 (never fake numbered season)
+  const ova = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/one-piece/one-piece-ova-1-vostfr/',
+    'One Piece - OVA 1 VOSTFR',
+    ''
+  );
+  assert.equal(ova.saison, 0);
+
+  const halfEp = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/frieren/frieren-12.5-vostfr/',
+    'Frieren - 12.5 VOSTFR',
+    ''
+  );
+  assert.equal(halfEp.saison, 0);
+  assert.equal(halfEp.episode, 12);
+  assert.equal(halfEp.code_episode, 'S00E12');
+
+  const epZero = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/bleach/bleach-00-vostfr/',
+    'Bleach - Episode 0 VOSTFR',
+    ''
+  );
+  assert.equal(epZero.saison, 0);
+  assert.equal(epZero.episode, 0);
+
+  // "Special" as part of the anime's real name must NOT turn it into a special (saison = 0)
+  const returnerSpecial = normalizeMediaMetadata(
+    'https://voiranime.cx/anime/a-returners-magic-should-be-special-2/episode-11/',
+    "A Returner's Magic Should Be Special 2 - 11 VOSTFR",
+    ''
+  );
+  assert.equal(returnerSpecial.saison, 1);
+  assert.equal(returnerSpecial.episode, 11);
+
+  // Verify SQLite startup migration repairs S52E53 (Bleach) and Ace of Diamond (Saison 1)
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmpDbPath = path.join(os.tmpdir(), `mediaindex-s52-test-${process.pid}-${Date.now()}.db`);
+  const prevDbPath = process.env.SQLITE_DB_PATH;
+  process.env.SQLITE_DB_PATH = tmpDbPath;
+  try {
+    const seedDb = new DatabaseSync(tmpDbPath);
+    seedDb.exec(`
+      CREATE TABLE films (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        media_type TEXT NOT NULL DEFAULT 'anime',
+        titre TEXT NOT NULL,
+        titre_serie TEXT NOT NULL DEFAULT '',
+        saison INTEGER NOT NULL DEFAULT 0,
+        episode INTEGER NOT NULL DEFAULT 0,
+        code_episode TEXT NOT NULL DEFAULT '',
+        annee INTEGER,
+        slug TEXT NOT NULL DEFAULT '',
+        cle_tri TEXT NOT NULL DEFAULT '',
+        tmdb_id TEXT,
+        url_source TEXT NOT NULL UNIQUE,
+        lastmod TEXT,
+        date_ajout TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE lecteurs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        film_id INTEGER NOT NULL,
+        nom_serveur TEXT NOT NULL,
+        fournisseur TEXT NOT NULL,
+        langue TEXT NOT NULL DEFAULT 'Inconnue',
+        qualite TEXT NOT NULL DEFAULT 'Inconnue',
+        url_iframe TEXT NOT NULL,
+        statut TEXT NOT NULL DEFAULT 'ok',
+        date_verification TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE(film_id, url_iframe)
+      );
+      CREATE TABLE sitemap_entries (
+        url TEXT PRIMARY KEY,
+        lastmod TEXT,
+        discovered_at TEXT NOT NULL DEFAULT (datetime('now')),
+        last_scanned_at TEXT,
+        scan_status TEXT NOT NULL DEFAULT 'pending'
+      );
+      CREATE TABLE robot_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        level TEXT NOT NULL,
+        phase TEXT NOT NULL,
+        message TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE TABLE autopilot_config (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        interval_seconds REAL NOT NULL DEFAULT 3600,
+        concurrency INTEGER NOT NULL DEFAULT 4,
+        delay_ms INTEGER NOT NULL DEFAULT 250,
+        power_plan TEXT NOT NULL DEFAULT 'auto',
+        sitemap_refresh_enabled INTEGER NOT NULL DEFAULT 1,
+        sitemap_urls TEXT NOT NULL DEFAULT '',
+        last_run_at TEXT,
+        last_status TEXT
+      );
+    `);
+    seedDb
+      .prepare(
+        `INSERT INTO films (media_type, titre, titre_serie, saison, episode, code_episode, slug, cle_tri, url_source)
+         VALUES ('anime', 'Bleach - 052x053 VOSTFR', 'Bleach', 52, 53, 'S52E53', 'bleach-s52e53', 'bleach#S52E53', 'https://voiranime.cx/anime/bleach/bleach-052x053-vostfr/')`
+      )
+      .run();
+    seedDb
+      .prepare(
+        `INSERT INTO films (media_type, titre, titre_serie, saison, episode, code_episode, slug, cle_tri, url_source)
+         VALUES ('anime', 'Ace of Diamond (Saison 1) - 01 VOSTFR', 'Ace of Diamond (Saison 1)', 1, 1, 'S01E01', 'ace-of-diamond-saison-1-s01e01', 'ace-of-diamond-saison-1#S01E01', 'https://voiranime.cx/anime/diamond-no-ace/ace-01-vostfr/')`
+      )
+      .run();
+    seedDb.close();
+
+    const dbMod = await import(`./db.ts?s52=${Date.now()}`);
+    dbMod.initSchema();
+    const bleachRow = dbMod.db
+      .prepare(`SELECT saison, episode, code_episode, titre_serie FROM films WHERE url_source LIKE '%052x053%'`)
+      .get() as { saison: number; episode: number; code_episode: string; titre_serie: string };
+    assert.equal(bleachRow.saison, 1);
+    assert.equal(bleachRow.episode, 52);
+    assert.equal(bleachRow.code_episode, 'S01E52');
+    assert.equal(bleachRow.titre_serie, 'Bleach');
+
+    const aceRow = dbMod.db
+      .prepare(`SELECT saison, episode, code_episode, titre_serie FROM films WHERE url_source LIKE '%diamond-no-ace%'`)
+      .get() as { saison: number; episode: number; code_episode: string; titre_serie: string };
+    assert.equal(aceRow.saison, 1);
+    assert.equal(aceRow.episode, 1);
+    assert.equal(aceRow.titre_serie, 'Ace of Diamond');
+    dbMod.db.close();
+  } finally {
+    if (prevDbPath === undefined) delete process.env.SQLITE_DB_PATH;
+    else process.env.SQLITE_DB_PATH = prevDbPath;
+    for (const suffix of ['', '-wal', '-shm']) {
+      try {
+        fs.unlinkSync(`${tmpDbPath}${suffix}`);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+});
+
 

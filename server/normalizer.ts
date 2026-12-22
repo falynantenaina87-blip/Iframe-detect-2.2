@@ -259,6 +259,130 @@ export function cleanSeoTitle(raw: string): string {
   return deduplicateRepeatedTitleSegments(normalizeTypography(s));
 }
 
+const ORDINAL_SEASON_MAP: Array<[RegExp, number]> = [
+  [/\b(?:first|1st)\s+season\b/i, 1],
+  [/\b(?:second|2nd)\s+season\b/i, 2],
+  [/\b(?:third|3rd)\s+season\b/i, 3],
+  [/\b(?:fourth|4th)\s+season\b/i, 4],
+  [/\b(?:fifth|5th)\s+season\b/i, 5],
+  [/\b(?:sixth|6th)\s+season\b/i, 6],
+  [/\b(?:seventh|7th)\s+season\b/i, 7],
+  [/\b(?:eighth|8th)\s+season\b/i, 8],
+  [/\b(?:ninth|9th)\s+season\b/i, 9],
+  [/\b(?:tenth|10th)\s+season\b/i, 10],
+];
+
+function romanToNumber(roman: string): number {
+  switch (roman.toLowerCase()) {
+    case 'i':
+      return 1;
+    case 'ii':
+      return 2;
+    case 'iii':
+      return 3;
+    case 'iv':
+      return 4;
+    case 'v':
+      return 5;
+    case 'vi':
+      return 6;
+    case 'vii':
+      return 7;
+    case 'viii':
+      return 8;
+    default:
+      return 0;
+  }
+}
+
+function isLikelyYear(n: number): boolean {
+  return n >= 1920 && n <= 2035;
+}
+
+/**
+ * Extracts an explicit season number from a title or URL pathname while avoiding
+ * false positives such as "Mob Psycho 100", "Kaiju No. 8", "86", "3-gatsu no Lion",
+ * "Code 002", "Area 88", "Steins;Gate 0", "Re:Zero", "Fate/Zero", "Darling in the FranXX".
+ */
+function extractExplicitSeason(
+  workingTitle: string,
+  urlPathname: string
+): { saison: number; hasKeyword: boolean } {
+  const combined = `${workingTitle} ${urlPathname}`;
+
+  // 1. Parenthesized / bracketed season: (Saison 2), [Saison 2], (Season 2), (S2)
+  const bracketSeason = workingTitle.match(/[([【]\s*(?:saison|season|s)[\s._-]*(\d{1,2})\s*[)\]】]/i);
+  if (bracketSeason) {
+    const n = parseInt(bracketSeason[1], 10);
+    if (n >= 1 && n <= 15) return { saison: n, hasKeyword: true };
+  }
+
+  // 2. Ordinal / English seasons: Second Season, 2nd Season, 3rd Season, 4th Season... (check before kwNum so "Second Season - 05" never parses 05)
+  for (const [re, num] of ORDINAL_SEASON_MAP) {
+    if (re.test(workingTitle) || re.test(urlPathname.replace(/[-_]+/g, ' '))) {
+      return { saison: num, hasKeyword: true };
+    }
+  }
+
+  // 3. Explicit Saison / Season keyword + number or Roman numeral (no spaced dash like "Season - 05")
+  const kwNum = combined.match(/\b(?:saison|season)(?:[._/-]|\s+)(\d{1,2})\b/i);
+  if (kwNum) {
+    const n = parseInt(kwNum[1], 10);
+    if (n >= 1 && n <= 15) return { saison: n, hasKeyword: true };
+  }
+  const kwRoman = combined.match(/\b(?:saison|season)(?:[._/-]|\s+)(viii|vii|vi|iv|v|iii|ii|i)\b/i);
+  if (kwRoman) {
+    const n = romanToNumber(kwRoman[1]);
+    if (n >= 1 && n <= 15) return { saison: n, hasKeyword: true };
+  }
+
+  // 4. Act II / Act III / Act 2 / Acte 2
+  const actMatch =
+    workingTitle.match(/\bact(?:e)?(?:[._/-]|\s+)(viii|vii|vi|iv|v|iii|ii|[2-9])\b/i) ||
+    urlPathname.replace(/[-_]+/g, ' ').match(/\bact(?:e)?\s+(viii|vii|vi|iv|v|iii|ii|[2-9])\b/i);
+  if (actMatch) {
+    const raw = actMatch[1];
+    const n = /^\d+$/.test(raw) ? parseInt(raw, 10) : romanToNumber(raw);
+    if (n >= 2 && n <= 15) return { saison: n, hasKeyword: true };
+  }
+
+  // 5. Strict S2 standalone token (never matching PS5, etc.)
+  const sOnly = combined.match(/(?:^|[\s._/(-])s(\d{1,2})(?=$|[\s._/)-])/i);
+  if (sOnly) {
+    const n = parseInt(sOnly[1], 10);
+    if (n >= 1 && n <= 15) return { saison: n, hasKeyword: true };
+  }
+
+  // 6. Trailing Roman numeral sequel (II, III, IV) on title before optional episode/lang suffix
+  const titleWithoutEpLang = workingTitle
+    .replace(/\s*(?:[-–—−:]\s*(?:episode|ep|chapitre)?\s*\d{1,4}(?:\s*[-–—−xX&+]\s*\d{1,4})?(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?)\s*$/i, '')
+    .replace(/\s*[([【]\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*[)\]】]\s*$/i, '')
+    .replace(/\s*\b(?:vostfr|vf|vosta|multi|vo)\b\s*$/i, '')
+    .trim();
+  const trailingRoman = titleWithoutEpLang.match(/(?:[:\-–—−]\s*|\s+)(iv|iii|ii)\s*$/i);
+  if (trailingRoman) {
+    const n = romanToNumber(trailingRoman[1]);
+    if (n >= 2 && n <= 4) return { saison: n, hasKeyword: false };
+  }
+
+  return { saison: 0, hasKeyword: false };
+}
+
+function isSpecialOrOvaTitle(workingTitle: string, lastPathSeg: string, urlPathname: string): boolean {
+  const pathLower = urlPathname.toLowerCase();
+  if (/\/(?:ova|oav|oad|specials?|recaps?)\//i.test(pathLower)) return true;
+  if (/(?:^|[-_])(?:ova|oav|oad|special|sp|recap)(?:[-_]\d+)?(?:[-_](?:vostfr|vf|vosta|multi|vo))?$/i.test(lastPathSeg)) {
+    return true;
+  }
+  if (
+    /(?:[-–—−:([]\s*|\b)(?:ova|oav|oad|r[eé]cap|recap|hors[- ]s[eé]rie)\b/i.test(workingTitle) ||
+    /(?:[-–—−:([【]\s*)(?:sp[eé]cial|special|sp)(?:\s*\d+)?\b/i.test(workingTitle)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function normalizeMediaMetadata(
   urlSource: string,
   rawTitle: string,
@@ -274,6 +398,7 @@ export function normalizeMediaMetadata(
   slug: string;
   cle_tri: string;
   tmdb_id: string | null;
+  anomaly?: string;
 } {
   let urlPathname = urlSource;
   try {
@@ -288,41 +413,110 @@ export function normalizeMediaMetadata(
   const isSeriesOverviewUrl =
     pathSegments.length === 2 &&
     /^(?:animes?|series?|mangas?|films?|drama|cartoons?)$/i.test(pathSegments[0]);
+  const hasDistinctEpisodeSeg =
+    !isSeriesOverviewUrl &&
+    Boolean(lastPathSeg) &&
+    lastPathSeg.toLowerCase() !== parentPathSeg.toLowerCase();
 
   const seoCleanedTitle = cleanSeoTitle(rawTitle);
   const workingTitle = seoCleanedTitle || rawTitle;
   const combined = `${urlPathname} ${rawTitle} ${contextText}`.toLowerCase();
 
-  // Detect episode & season from URL or title
+  // Detect episode & season from URL or title (doubles/specials FIRST, then SxE, then explicit season/episode)
   let saison = 0;
   let episode = 0;
+  let anomaly: string | undefined;
 
-  const titleAndSegForMatch = `${workingTitle} ${lastPathSeg}`;
-  const sxeMatch =
-    titleAndSegForMatch.match(/s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i) ||
-    titleAndSegForMatch.match(/\b(\d{1,2})x(\d{1,4})\b/i);
+  const explicitSeason = extractExplicitSeason(workingTitle, urlPathname);
+  let hasExplicitSeasonKeyword = explicitSeason.hasKeyword;
 
-  if (sxeMatch) {
-    saison = parseInt(sxeMatch[1], 10);
-    episode = parseInt(sxeMatch[2], 10);
-  } else {
-    const seasonOnly = `${workingTitle} ${urlPathname}`.match(/\b(?:s(?:aison|eason)[\s._/-]*(\d{1,2})|s(\d{1,2}))\b/i);
+  const titleAndSegForMatch = `${workingTitle} ${hasDistinctEpisodeSeg ? lastPathSeg : ''}`;
+  const isSpecial = isSpecialOrOvaTitle(workingTitle, lastPathSeg, urlPathname);
+
+  // Check decimal episode (e.g. 0.5, 12.5, 24.5) so it never becomes "125" or "Saison 12"
+  const decimalEpMatch =
+    workingTitle.match(/(?:(?:episode|ep|chapitre)[\s._-]*|[-–—−:]\s*|\s)(\d{1,3})\.(\d{1,2})(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i) ||
+    (hasDistinctEpisodeSeg
+      ? lastPathSeg.match(/[-_](\d{1,3})\.(\d{1,2})(?:[-_](?:vostfr|vf|vosta|multi|vo))?$/i)
+      : null);
+
+  // Check explicit S01E03 / Saison 1 Episode 3
+  const sxeExplicitMatch = titleAndSegForMatch.match(
+    /s(?:aison|eason)?[\s._-]*(\d{1,2})[\s._/-]*e(?:p(?:isode)?)?[\s._-]*(\d{1,4})/i
+  );
+
+  // Check AxB (could be classic TV S2E03 OR French anime double episode 052x053 / 68x69 / 73x74 / 75x76)
+  const axbMatch = titleAndSegForMatch.match(/\b(\d{1,4})\s*[xX]\s*(\d{1,4})\b/);
+
+  // Check explicit multi-episode separator patterns: Ep 52-53, - 52-53 VOSTFR, - 52 & 53, - 52+53
+  const titleRangeEpMatch = workingTitle.match(
+    /(?:(?:episode|ep|chapitre)[\s._-]*|[-–—−:]\s*)(\d{1,4})\s*(?:[-–—−&+])\s*(\d{1,4})(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i
+  );
+  const slugRangeEpMatch = hasDistinctEpisodeSeg
+    ? lastPathSeg.match(/[-_](\d{1,4})[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:[-_.]?(?:mp4|mkv|avi|webm))?$/i)
+    : null;
+  const isSlugRangeGuarded =
+    slugRangeEpMatch &&
+    slugRangeEpMatch.index !== undefined &&
+    /(?:saison|season|part|partie|cour|cours|act)$/i.test(lastPathSeg.slice(0, slugRangeEpMatch.index));
+  const rangeEpMatch = titleRangeEpMatch || (!isSlugRangeGuarded ? slugRangeEpMatch : null);
+
+  if (sxeExplicitMatch) {
+    saison = parseInt(sxeExplicitMatch[1], 10);
+    episode = parseInt(sxeExplicitMatch[2], 10);
+    hasExplicitSeasonKeyword = true;
+  } else if (decimalEpMatch && !isLikelyYear(parseInt(decimalEpMatch[1], 10))) {
+    // Store recap / .5 specials cleanly under saison = 0
+    saison = 0;
+    episode = parseInt(decimalEpMatch[1], 10);
+    anomaly = `Épisode spécial décimal détecté (${decimalEpMatch[1]}.${decimalEpMatch[2]})`;
+  } else if (axbMatch) {
+    const rawA = axbMatch[1];
+    const a = parseInt(rawA, 10);
+    const b = parseInt(axbMatch[2], 10);
+    const isLikelyDoubleEp =
+      rawA.length >= 3 ||
+      a >= 20 ||
+      ((b === a + 1 || b === a + 2) && a >= 5) ||
+      (a >= 10 && !hasExplicitSeasonKeyword);
+
+    if (isLikelyDoubleEp && !isLikelyYear(a)) {
+      saison = isSpecial ? 0 : explicitSeason.saison || 1;
+      episode = a;
+      anomaly = `Double épisode AxB normalisé (${rawA}x${axbMatch[2]} → S${pad2(saison)}E${pad2(episode)})`;
+    } else if (a > 0 && b >= 0) {
+      saison = a;
+      episode = b;
+    }
+  } else if (rangeEpMatch) {
+    const a = parseInt(rangeEpMatch[1], 10);
+    const b = parseInt(rangeEpMatch[2], 10);
+    const maxGap = titleRangeEpMatch ? 4 : 2;
+    if (a > 0 && b > a && b - a <= maxGap && !isLikelyYear(a) && !isLikelyYear(b)) {
+      saison = isSpecial ? 0 : explicitSeason.saison || 1;
+      episode = a;
+    }
+  }
+
+  if (saison === 0 && episode === 0 && !decimalEpMatch) {
+    if (explicitSeason.saison > 0) saison = explicitSeason.saison;
+
     const epOnly = titleAndSegForMatch.match(/(?:episode|chapitre|ep)[\s._/-]*(\d{1,4})\b/i);
-    if (seasonOnly) saison = parseInt(seasonOnly[1] || seasonOnly[2], 10);
     if (epOnly) {
-      episode = parseInt(epOnly[1], 10);
-      if (saison === 0) saison = 1;
+      const epNum = parseInt(epOnly[1], 10);
+      if (epNum === 0) {
+        saison = 0;
+        episode = 0;
+      } else if (!isLikelyYear(epNum)) {
+        episode = epNum;
+        if (saison === 0 && !isSpecial) saison = 1;
+      }
     } else {
       // French streaming anime/episode convention:
       // 1) Explicit separator in title anchored at end ("... - 01 VOSTFR", "... - 05", "... - 05 (VF)")
       // 2) Only the final episode URL segment (never parent series slug like /anime/shingeki-no-kyojin-2-vf/)
-      const hasDistinctEpisodeSeg =
-        !isSeriesOverviewUrl &&
-        Boolean(lastPathSeg) &&
-        lastPathSeg.toLowerCase() !== parentPathSeg.toLowerCase();
-
       const trailingEp =
-        workingTitle.match(/[-–—−:]\s*(\d{1,4})(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i) ||
+        workingTitle.match(/[-–—−:]\s*(\d{1,4})(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i) ||
         (hasDistinctEpisodeSeg
           ? lastPathSeg.match(/[-_](\d{1,4})-(?:vostfr|vf|vosta|multi|vo)(?:[-_.]?(?:mp4|mkv|avi|webm))?$/i) ||
             lastPathSeg.match(/[-_](\d{1,4})(?:[-_.]?(?:mp4|mkv|avi|webm))?$/i)
@@ -334,21 +528,50 @@ export function normalizeMediaMetadata(
       if (trailingEp) {
         const num = parseInt(trailingEp[1], 10);
         // Guard against treating a release year (1920..2035) as an episode number
-        if (num > 0 && !(num >= 1920 && num <= 2035)) {
+        if (num === 0) {
+          saison = 0;
+          episode = 0;
+        } else if (num > 0 && !isLikelyYear(num)) {
           episode = num;
-          if (saison === 0) saison = 1;
+          if (saison === 0 && !isSpecial) saison = 1;
         }
       }
     }
   }
 
+  // Specials / OVAs / OADs / Recaps never create numbered fake seasons
+  if (isSpecial && saison > 0 && !sxeExplicitMatch) {
+    saison = 0;
+  }
+
+  // Sanity guard: refuse impossible seasons (e.g. S52, S68, S73, S75)
+  if (saison > 15 || (saison >= 10 && !hasExplicitSeasonKeyword)) {
+    const badSeason = saison;
+    saison = 1;
+    if (episode === badSeason + 1 || episode === badSeason + 2) {
+      episode = badSeason;
+    }
+    anomaly = `Saison aberrante (${badSeason}) ramenée à 1`;
+  }
+
   // Detect media_type
+  const isMovieTitle =
+    /\/films?\//i.test(urlPathname) ||
+    /\b(?:the\s+movie|le\s+film)\b/i.test(workingTitle) ||
+    /(?:[-–—−:]\s*|\b)(?:movie|film)(?:\s+\d+)?\s*$/i.test(workingTitle);
+
   let media_type: MediaType = 'film';
-  if (
+  if (isMovieTitle && !/\/animes?\//i.test(urlPathname)) {
+    media_type = 'film';
+  } else if (
     /\b(anime|animes|animé|animés|vostfr|shonen|seinen|isekai|ona|ova)\b/i.test(combined) ||
     /\/animes?\//i.test(urlPathname)
   ) {
     media_type = 'anime';
+    // Dedicated anime movie page (no episode number) -> keep as 'film' if clearly labeled Movie/Film
+    if (isMovieTitle && episode === 0 && saison === 0) {
+      media_type = 'film';
+    }
   } else if (
     saison > 0 ||
     episode > 0 ||
@@ -366,11 +589,11 @@ export function normalizeMediaMetadata(
   const tmdbMatch = `${contextText}`.match(/themoviedb\.org\/(?:movie|tv)\/(\d+)|tmdb[_-]?id["':=\s]+(\d+)/i);
   const tmdb_id = tmdbMatch ? (tmdbMatch[1] || tmdbMatch[2]) : null;
 
-  // Clean title (remove SEO/site prefixes & suffixes, keep episode number & language when episode page)
+  // Clean title (remove SEO/site prefixes & suffixes, keep episode number & double-ep mention for display)
   let cleanTitle = cleanSeoTitle(workingTitle)
     .replace(/\s*-\s*\d{1,4}\s*$/i, (full, offset, str) => {
-      // Strip duplicate trailing "- 01" when "01 VOSTFR" is already in the title (e.g., "Title - 01 VOSTFR - 01")
-      return /\d+\s*(?:vostfr|vf|vosta|multi)/i.test(str.slice(0, offset)) ? '' : full;
+      // Strip duplicate trailing "- 01" when "01 VOSTFR" or "052x053 VOSTFR" is already in the title
+      return /\d+(?:\s*[xX&+-]\s*\d+)?\s*(?:vostfr|vf|vosta|multi)/i.test(str.slice(0, offset)) ? '' : full;
     })
     .replace(/\s+/g, ' ')
     .trim();
@@ -380,30 +603,59 @@ export function normalizeMediaMetadata(
     cleanTitle = lastSeg.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
   }
 
-  // Series base title (pure title for TMDB poster matching & catalog grouping: no SEO, no episode, no (VF)/(VOSTFR))
-  let titre_serie = cleanTitle
-    .replace(/\s*[-–—−:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
-    .replace(/\s*[-–—−:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}.*$/i, '')
-    .replace(/\s*[-–—−:]\s*\d{1,4}(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i, '')
-    .replace(/\s*[-–—−:]?\s*s(?:aison|eason)\s*\d{1,2}\s*$/i, '')
-    .replace(/\s*\(\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*\)\s*$/i, '')
-    .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
-    .replace(/\s*\(\d{4}\)\s*$/, '')
-    .trim();
+  // Series base title (canonical parent title for TMDB matching & catalog grouping:
+  // strips episodes, double-episodes, language tags, (Saison X), Second Season, Act II, Part/Cour X, Roman sequels)
+  let titre_serie = cleanTitle;
+  const stripLangAndParens = (input: string) =>
+    input
+      .replace(/\s*[([【]\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*[)\]】]\s*$/i, '')
+      .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
+      .replace(/\s*\(\d{4}\)\s*$/, '')
+      .trim();
 
-  titre_serie = cleanSeoTitle(titre_serie)
-    .replace(/\s*\(\s*(?:vostfr|vf|vosta|multi|vo|fr|subfr)\s*\)\s*$/i, '')
-    .replace(/\s*\b(?:vostfr|vf|vosta|multi)\b\s*$/i, '')
-    .trim();
+  for (let pass = 0; pass < 4; pass++) {
+    const before = titre_serie;
+    titre_serie = titre_serie
+      .replace(/\s*[-–—−:]?\s*s(?:aison|eason)?\s*\d{1,2}\s*e(?:p(?:isode)?)?\s*\d{1,4}.*$/i, '')
+      .replace(/\s*[-–—−:]?\s*(?:episode|ep|chapitre)\s*\d{1,4}(?:\s*(?:[-–—−xX&+.]\s*\d{1,4}))?.*$/i, '')
+      .replace(/\s*[-–—−:]\s*\d{1,4}\s*(?:[-–—−xX&+]\s*\d{1,4})\s*(?:[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i, '')
+      .replace(/\s*[-–—−:]\s*\d{1,4}(?:\.\d{1,2})?(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i, '')
+      .replace(/\s*[([【]\s*(?:saison|season|part|partie|cour|cours|s)\s*\d{1,2}\s*[)\]】]\s*$/i, '')
+      .replace(/\s*[([【]\s*(?:final\s+season|second\s+season|third\s+season|fourth\s+season|act(?:e)?\s*(?:ii|iii|iv|v|[2-9]))\s*[)\]】]\s*$/i, '')
+      .replace(/\s*[-–—−:]?\s*(?:saison|season)\s*(?:\d{1,2}|viii|vii|vi|iv|v|iii|ii|i)\s*$/i, '')
+      .replace(/\s*[-–—−:]?\s*(?:first|second|third|fourth|fifth|final|1st|2nd|3rd|4th|5th)\s+season\s*$/i, '')
+      .replace(/\s*[-–—−:]?\s*(?:part|partie|cour|cours)\s*\d{1,2}\s*$/i, '')
+      .replace(/\s*[-–—−:]?\s*act(?:e)?\s*(?:viii|vii|vi|iv|v|iii|ii|[2-9])\s*$/i, '')
+      .replace(/(?:[:\-–—−]\s*|\s+)(?:iv|iii|ii)\s*$/i, '')
+      .trim();
+    titre_serie = stripLangAndParens(titre_serie);
+    titre_serie = cleanSeoTitle(titre_serie);
+    titre_serie = stripLangAndParens(titre_serie);
+    if (titre_serie === before) break;
+  }
+
+  // Handle mid-title season marker like "Ace of Diamond (Saison 1) - 01 VOSTFR"
+  titre_serie = stripLangAndParens(
+    titre_serie
+      .replace(/\s*[([【]\s*(?:saison|season|part|partie|cour|cours|s)\s*\d{1,2}\s*[)\]】]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
 
   if (!titre_serie) titre_serie = cleanTitle;
 
   // For overview / non-episode anime pages, remove trailing language tag "(VF)"/"VOSTFR" from titre too so it's pure
-  if (media_type === 'anime' && saison === 0 && episode === 0) {
+  if (media_type === 'anime' && saison === 0 && episode === 0 && !isSpecial) {
     cleanTitle = titre_serie;
   }
 
-  const code_episode = saison > 0 || episode > 0 ? `S${pad2(saison || 1)}E${pad2(episode)}` : '';
+  const isZeroSeasonEpisode = isSpecial || Boolean(decimalEpMatch && !sxeExplicitMatch && saison === 0);
+  const code_episode =
+    isZeroSeasonEpisode && episode > 0
+      ? `S00E${pad2(episode)}`
+      : saison > 0 || episode > 0
+        ? `S${pad2(saison > 0 ? saison : isZeroSeasonEpisode ? 0 : 1)}E${pad2(episode)}`
+        : '';
   const slug = slugify(`${titre_serie}${code_episode ? `-${code_episode}` : ''}`) || 'media';
   const cle_tri = `${slugify(titre_serie)}#${code_episode || '0000'}`;
 
@@ -418,6 +670,7 @@ export function normalizeMediaMetadata(
     slug,
     cle_tri,
     tmdb_id,
+    ...(anomaly ? { anomaly } : {}),
   };
 }
 

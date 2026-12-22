@@ -625,7 +625,7 @@ export function extractPlayersFromHtml(html: string, pageUrl: string): Extracted
   const cleanedOg = cleanSeoTitle(ogTitle);
   const cleanedDoc = cleanSeoTitle(docTitle);
   const hasEpisodeCue = (t: string) =>
-    /(?:episode|chapitre|ep)\s*\d+|\bs\d+\s*e\d+|[-–—−:]\s*\d{1,4}(?:\s*\(?\s*(?:vostfr|vf|vosta|multi|vo)\s*\)?)?\s*$/i.test(t);
+    /(?:episode|chapitre|ep)\s*\d+|\bs\d+\s*e\d+|\b\d{1,4}\s*[xX&+]\s*\d{1,4}\b|[-–—−:]\s*\d{1,4}(?:\s*[-–—−]\s*\d{1,4}|\.\d{1,2})?(?:\s*[([【]?\s*(?:vostfr|vf|vosta|multi|vo)\s*[)\]】]?)?\s*$/i.test(t);
   const ogHasSeoPrefix = /^(?:regarder|voir|visionner|streaming|t[eé]l[eé]charger|watch)\b/i.test(ogTitle);
 
   let rawTitle = '';
